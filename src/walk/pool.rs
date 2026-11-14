@@ -150,17 +150,21 @@ impl RowLimit {
     // Whether the queued scan with key `first` may be made while `held` rows
     // are held and the walk last waited for `awaited`.
     //
-    // Below the limit any scan may be made. At the limit, a scan may be made
-    // if its directory is the one the walk waits for, or lies below it. So
-    // may a scan below the outermost directory the walk measures, for up to
-    // the allowance more. What the allowance adds is one subtree, and no more
-    // than a part once the subtree is known to fit one.
+    // Below the limit any scan may be made. At the limit, the scan the walk
+    // waits for may be made, however many rows are held: the walk cannot go
+    // on without it. So may a scan below the outermost directory the walk
+    // measures, for up to the allowance more. What the allowance adds is one
+    // subtree, and no more than a part once the subtree is known to fit one.
+    //
+    // A scan below the directory the walk last waited for is not the scan it
+    // waits for. The walk may be far from asking for it, while its sink keeps
+    // a part.
     fn admits(&self, first: &[u32], held: usize, awaited: Option<&Awaited>) -> bool {
         if held < self.rows {
             return true;
         }
         awaited.is_some_and(|awaited| {
-            first.starts_with(&awaited.key)
+            *first == *awaited.key
                 || (first.starts_with(&awaited.key[..awaited.measuring])
                     && held < self.rows + self.measuring_allowance)
         })
@@ -949,5 +953,56 @@ impl Drop for BreakOnPanic<'_, '_> {
         self.0.wake_walk.notify_all();
         self.0.wake_workers.notify_all();
         self.0.wake_adder.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Awaited, RowLimit};
+
+    const LIMIT: RowLimit = RowLimit {
+        rows: 100,
+        measuring_allowance: 10,
+    };
+
+    // The walk waits for the directory with key `[1, 3]`, and measures the
+    // directory with key `[1]`.
+    fn awaited() -> Awaited {
+        Awaited {
+            key: [1, 3].into(),
+            measuring: 1,
+        }
+    }
+
+    #[test]
+    fn below_the_limit_any_scan_is_admitted() {
+        assert!(LIMIT.admits(&[7], 99, None));
+        assert!(LIMIT.admits(&[7], 99, Some(&awaited())));
+    }
+
+    #[test]
+    fn at_the_limit_the_scan_the_walk_waits_for_is_admitted() {
+        assert!(LIMIT.admits(&[1, 3], 100, Some(&awaited())));
+        assert!(LIMIT.admits(&[1, 3], 100_000, Some(&awaited())));
+    }
+
+    #[test]
+    fn at_the_limit_a_scan_outside_the_measured_directory_is_refused() {
+        assert!(!LIMIT.admits(&[7], 100, None));
+        assert!(!LIMIT.admits(&[7], 100, Some(&awaited())));
+    }
+
+    #[test]
+    fn a_scan_below_the_measured_directory_is_admitted_up_to_the_allowance() {
+        assert!(LIMIT.admits(&[1, 5], 109, Some(&awaited())));
+        assert!(!LIMIT.admits(&[1, 5], 110, Some(&awaited())));
+    }
+
+    // The walk has the unit of `[1, 3]` and has not yet asked for anything
+    // below it, because its sink keeps a part.
+    #[test]
+    fn a_scan_below_the_awaited_directory_is_refused_past_the_allowance() {
+        assert!(LIMIT.admits(&[1, 3, 9], 109, Some(&awaited())));
+        assert!(!LIMIT.admits(&[1, 3, 9], 110, Some(&awaited())));
     }
 }
