@@ -48,7 +48,9 @@ use std::path::Path;
 
 use error_stack::{Report, ResultExt as _};
 
-use crate::frames::{Codec, Frame, ReadError, WriteError, decode_index, decode_line, write_frames};
+use crate::frames::{
+    Codec, Frame, ReadError, WriteError, decode_index, decode_line, read_error, write_frames,
+};
 use crate::manifest::Index;
 use crate::walk::WalkOptions;
 
@@ -210,10 +212,10 @@ impl<'a> ManifestFile<'a> {
                 .checked_add(span.len)
                 .is_none_or(|end| end > bytes.len())
         }) {
-            return corrupt(|| format!("frame {number} lies outside the file"));
+            return read_error(|| format!("frame {number} lies outside the file"));
         }
         let Some((index_at, parts)) = frames.split_last() else {
-            return corrupt(|| "the file holds no index frame".to_owned());
+            return read_error(|| "the file holds no index frame".to_owned());
         };
         let index = decode_index(
             format.codec(),
@@ -221,7 +223,7 @@ impl<'a> ManifestFile<'a> {
         )
         .attach_with(|| "in the index".to_owned())?;
         if index.parts.len() != parts.len() {
-            return corrupt(|| {
+            return read_error(|| {
                 format!(
                     "the index lists {} parts and the file holds {}",
                     index.parts.len(),
@@ -252,7 +254,7 @@ impl<'a> ManifestFile<'a> {
     /// or if it does not decode to the length the format recorded for it.
     pub fn part_json(&self, number: usize) -> Result<Vec<u8>, Report<ReadError>> {
         if number >= self.index.parts.len() {
-            return corrupt(|| format!("there is no part {number}"));
+            return read_error(|| format!("there is no part {number}"));
         }
         let span = self.frames[number];
         let frame = &self.bytes[span.start..span.start + span.len];
@@ -260,16 +262,12 @@ impl<'a> ManifestFile<'a> {
             decode_line(self.format.codec(), frame).attach_with(|| format!("part {number}"))?;
         let decoded = line.len() as u64 + 1;
         if span.raw_len.is_some_and(|recorded| recorded != decoded) {
-            return corrupt(|| {
+            return read_error(|| {
                 format!("part {number} decodes to {decoded} bytes, not the recorded length")
             });
         }
         Ok(line)
     }
-}
-
-fn corrupt<T>(what: impl FnOnce() -> String) -> Result<T, Report<ReadError>> {
-    Err(ReadError).attach_with(what)
 }
 
 impl std::fmt::Debug for ManifestFile<'_> {

@@ -29,7 +29,6 @@
 //! therefore stops the walk. The index holds one entry for each part, and
 //! grows with the walk.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -38,6 +37,7 @@ use std::thread;
 
 use error_stack::{Report, ResultExt as _};
 
+use crate::in_order::InOrder;
 use crate::manifest::{Index, PartEntry, TreePart};
 use crate::walk::{WalkError, WalkOptions, reserve_walk_handles, walk_parts};
 
@@ -288,7 +288,7 @@ impl Worker {
 
     fn encode(&mut self, sequence: usize, part: &TreePart) -> Result<Encoded, Report<WriteError>> {
         // An eighth more than the estimate, so that the JSON fits.
-        room(&mut self.line, part.estimate() + part.estimate() / 8);
+        clear_with_room(&mut self.line, part.estimate() + part.estimate() / 8);
         part.write_json(&mut self.line).change_context(WriteError)?;
         self.line.push(b'\n');
         self.encoder.encode(&self.line, &mut self.frame)?;
@@ -302,9 +302,10 @@ impl Worker {
 }
 
 /// Empties `buffer` and makes room in it for `bytes`. A buffer that is too
-/// small is replaced, not grown: growing would copy what it held, which is of
-/// no more use, and an allocator may copy it into memory it has not touched.
-pub(crate) fn room(buffer: &mut Vec<u8>, bytes: usize) {
+/// small is replaced and not grown. Growing would copy what it held, which is
+/// of no more use, and an allocator may copy it into memory it has not
+/// touched.
+pub(crate) fn clear_with_room(buffer: &mut Vec<u8>, bytes: usize) {
     if buffer.capacity() < bytes {
         *buffer = Vec::with_capacity(bytes);
     } else {
@@ -312,19 +313,19 @@ pub(crate) fn room(buffer: &mut Vec<u8>, bytes: usize) {
     }
 }
 
-// Hand encoded parts to the sink as they arrive, holding back any that come
-// early. Returns the index entries.
+// Hands the encoded parts to the sink in walk order. A part that arrives
+// before an earlier one is kept until its turn. Returns the index entries.
 fn hand_out_in_order(
     done: Receiver<Result<Encoded, Report<WriteError>>>,
     sink: &mut (dyn FnMut(Frame) -> Result<(), Report<WriteError>> + Send),
     permits: &mpsc::SyncSender<()>,
 ) -> Result<Vec<PartEntry>, Report<WriteError>> {
-    let mut early = BTreeMap::new();
+    let mut early = InOrder::default();
     let mut entries = Vec::new();
     for encoded in done {
         let encoded = encoded?;
-        early.insert(encoded.sequence, encoded);
-        while let Some(encoded) = early.remove(&entries.len()) {
+        early.keep(encoded.sequence, encoded);
+        while let Some(encoded) = early.take_next() {
             sink(Frame {
                 kind: FrameKind::Part(entries.len()),
                 bytes: encoded.bytes,
@@ -334,7 +335,7 @@ fn hand_out_in_order(
             let _ = permits.send(());
         }
     }
-    if let Some(&sequence) = early.keys().next() {
+    if let Some(sequence) = early.first_kept() {
         return Err(WriteError).attach_with(|| {
             format!(
                 "part {} never arrived, but part {sequence} did",
@@ -345,6 +346,12 @@ fn hand_out_in_order(
     Ok(entries)
 }
 
+/// Returns a [`ReadError`] whose report says in `what` which rule of the
+/// format the bytes break.
+pub(crate) fn read_error<T>(what: impl FnOnce() -> String) -> Result<T, Report<ReadError>> {
+    Err(ReadError).attach_with(what)
+}
+
 /// Decodes one frame and returns its line of JSON, without the newline.
 ///
 /// # Errors
@@ -353,7 +360,7 @@ fn hand_out_in_order(
 pub fn decode_line(codec: &dyn Codec, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
     let mut line = codec.decode(frame)?;
     if line.pop() != Some(b'\n') {
-        return Err(ReadError).attach_with(|| "the frame does not end in a newline".to_owned());
+        return read_error(|| "the frame does not end in a newline".to_owned());
     }
     Ok(line)
 }

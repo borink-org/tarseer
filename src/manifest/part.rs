@@ -311,7 +311,7 @@ impl TreePart {
         self.directories.len() * fixed(EntryKind::Directory)
             + self.files.len() * fixed(EntryKind::File)
             + self.symlinks.len() * fixed(EntryKind::Symlink)
-            + self.text.text_len()
+            + self.text.bytes()
     }
 
     fn intern(&mut self, text: &str) -> Result<u32, Report<TreePartFull>> {

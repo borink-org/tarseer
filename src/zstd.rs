@@ -62,7 +62,7 @@ use std::io::Write;
 use error_stack::{Report, ResultExt as _};
 
 use crate::file::{Format, FrameSize, FrameSpan};
-use crate::frames::{Codec, Encoder, ReadError, WriteError};
+use crate::frames::{Codec, Encoder, ReadError, WriteError, clear_with_room, read_error};
 
 /// The zstd level of [`Zstd::default()`].
 pub const DEFAULT_LEVEL: i32 = 3;
@@ -157,13 +157,13 @@ impl Codec for Zstd {
             .map_err(|code| ZstdFailure(zstd_safe::get_error_name(code)))
             .change_context(ReadError)?;
         if compressed != frame.len() {
-            return corrupt(|| "bytes follow the zstd frame".to_owned());
+            return read_error(|| "bytes follow the zstd frame".to_owned());
         }
         let Ok(Some(declared)) = zstd_safe::get_frame_content_size(frame) else {
-            return corrupt(|| "the zstd frame does not declare its size".to_owned());
+            return read_error(|| "the zstd frame does not declare its size".to_owned());
         };
         if declared > MAX_RAW {
-            return corrupt(|| format!("the zstd frame declares {declared} bytes"));
+            return read_error(|| format!("the zstd frame declares {declared} bytes"));
         }
         let declared = usize::try_from(declared).change_context(ReadError)?;
         let mut out = Vec::with_capacity(declared);
@@ -171,7 +171,9 @@ impl Codec for Zstd {
             .map_err(|code| ZstdFailure(zstd_safe::get_error_name(code)))
             .change_context(ReadError)?;
         if produced != declared {
-            return corrupt(|| format!("the zstd frame produced {produced} of {declared} bytes"));
+            return read_error(|| {
+                format!("the zstd frame produced {produced} of {declared} bytes")
+            });
         }
         Ok(out)
     }
@@ -179,7 +181,7 @@ impl Codec for Zstd {
 
 impl Encoder for ZstdEncoder {
     fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
-        crate::frames::room(frame, zstd_safe::compress_bound(raw.len()));
+        clear_with_room(frame, zstd_safe::compress_bound(raw.len()));
         // Resets the session, keeps the parameters and the allocated tables.
         self.0
             .compress2(frame, raw)
@@ -231,15 +233,15 @@ impl Format for Zstd {
 
     fn locate(&self, bytes: &[u8]) -> Result<Vec<FrameSpan>, Report<ReadError>> {
         let Some(footer_at) = bytes.len().checked_sub(SEEK_TABLE_FOOTER_LEN) else {
-            return corrupt(|| format!("{} bytes is shorter than a seek table", bytes.len()));
+            return read_error(|| format!("{} bytes is shorter than a seek table", bytes.len()));
         };
         let footer = &bytes[footer_at..];
         if le_u32(&footer[5..9]) != SEEKABLE_MAGIC {
-            return corrupt(|| "no seek table at the end".to_owned());
+            return read_error(|| "no seek table at the end".to_owned());
         }
         let descriptor = footer[4];
         if descriptor & DESCRIPTOR_RESERVED != 0 {
-            return corrupt(|| "the seek table sets reserved bits".to_owned());
+            return read_error(|| "the seek table sets reserved bits".to_owned());
         }
         let entry_len = if descriptor & DESCRIPTOR_CHECKSUMS == 0 {
             SEEK_TABLE_ENTRY_LEN
@@ -252,13 +254,13 @@ impl Format for Zstd {
             .and_then(|entries| entries.checked_add(SKIPPABLE_HEAD_LEN + SEEK_TABLE_FOOTER_LEN))
             .and_then(|table_len| bytes.len().checked_sub(table_len))
         else {
-            return corrupt(|| format!("the seek table claims {count} frames"));
+            return read_error(|| format!("the seek table claims {count} frames"));
         };
         let table = &bytes[table_at..];
         if le_u32(&table[0..4]) != SEEK_TABLE_MAGIC
             || le_u32(&table[4..8]) as usize != table.len() - SKIPPABLE_HEAD_LEN
         {
-            return corrupt(|| "the seek table is not a skippable frame".to_owned());
+            return read_error(|| "the seek table is not a skippable frame".to_owned());
         }
 
         let mut frames = Vec::with_capacity(count);
@@ -272,18 +274,14 @@ impl Format for Zstd {
             });
             start = match start.checked_add(len) {
                 Some(end) if end <= table_at => end,
-                _ => return corrupt(|| "the frames run past the seek table".to_owned()),
+                _ => return read_error(|| "the frames run past the seek table".to_owned()),
             };
         }
         if start != table_at {
-            return corrupt(|| "the frames do not end where the seek table begins".to_owned());
+            return read_error(|| "the frames do not end where the seek table begins".to_owned());
         }
         Ok(frames)
     }
-}
-
-fn corrupt<T>(what: impl FnOnce() -> String) -> Result<T, Report<ReadError>> {
-    Err(ReadError).attach_with(what)
 }
 
 fn le_u32(bytes: &[u8]) -> u32 {

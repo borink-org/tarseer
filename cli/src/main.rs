@@ -110,12 +110,12 @@ fn main() -> ExitCode {
         ..WalkOptions::default()
     };
     match matches.get_one::<PathBuf>("out") {
-        Some(out) => write(directory, &options, out, &matches),
+        Some(out) => write_zstd_file(directory, &options, out, &matches),
         None => print_parts(directory, &options),
     }
 }
 
-fn write(
+fn write_zstd_file(
     directory: &Path,
     options: &WalkOptions<'_>,
     out: &Path,
@@ -141,7 +141,7 @@ fn write(
         .change_context(WriteError)
     {
         Ok(file) => file,
-        Err(report) => return fail(&report),
+        Err(report) => return print_failure(&report),
     };
     match write_file(
         directory,
@@ -154,7 +154,7 @@ fn write(
             summarize_manifest(&written);
             ExitCode::SUCCESS
         }
-        Err(report) => fail(&report),
+        Err(report) => print_failure(&report),
     }
 }
 
@@ -174,10 +174,10 @@ fn print_parts(directory: &Path, options: &WalkOptions<'_>) -> ExitCode {
     });
     match walked {
         Ok(skips) => {
-            summarize(&totals, skips);
+            summarize_parts(&totals, skips);
             ExitCode::SUCCESS
         }
-        Err(report) => fail(&report),
+        Err(report) => print_failure(&report),
     }
 }
 
@@ -192,13 +192,13 @@ struct Totals {
 // Prints the report and returns the failure exit code. `{:?}`, because a
 // `Report`'s `Display` is its top context alone and its `Debug` is every
 // context, every attachment, and a backtrace when `RUST_BACKTRACE` is set.
-fn fail<C: 'static>(report: &Report<C>) -> ExitCode {
+fn print_failure<C: 'static>(report: &Report<C>) -> ExitCode {
     eprintln!("tarseer: {report:?}");
     ExitCode::FAILURE
 }
 
 // The counts go to stderr so that stdout holds only the parts.
-fn summarize(totals: &Totals, skips: Skips) {
+fn summarize_parts(totals: &Totals, skips: Skips) {
     eprintln!(
         "{} parts, {} entries: {} files, {} directories, {} symlinks",
         totals.parts,

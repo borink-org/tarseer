@@ -30,6 +30,7 @@ use super::scan::{
     SpareRowBuffers, child_path, text_of,
 };
 use super::{WalkError, WalkOptions, estimate};
+use crate::in_order::InOrder;
 use crate::manifest::{EntryKind, TreePart};
 
 // The entries after which a worker hands over what it read, where it would
@@ -199,11 +200,8 @@ struct State {
     // the walk has cut.
     cut_lists: VecDeque<(usize, CutList)>,
     cut: usize,
-    // The parts the walk has not taken yet, from the next one it takes on.
-    // `None` keeps the place of a part that is not built yet. `taken` is how
-    // many the walk has taken, which is the number of the first.
-    built: VecDeque<Option<BuiltPart>>,
-    taken: usize,
+    // The parts that are built and that the walk has not taken yet.
+    built: InOrder<BuiltPart>,
     awaited: Option<Awaited>,
     walk: WalkThread,
     idle: usize,
@@ -213,27 +211,6 @@ struct State {
     short_of_handles: usize,
     closed: bool,
     broken: bool,
-}
-
-impl State {
-    // Keeps part `number` for the walk. Returns `true` if it is the next part
-    // the walk takes.
-    fn keep_built(&mut self, number: usize, built: BuiltPart) -> bool {
-        let place = number - self.taken;
-        if self.built.len() <= place {
-            self.built.resize_with(place + 1, || None);
-        }
-        self.built[place] = Some(built);
-        place == 0
-    }
-
-    // The next part, if it is built.
-    fn take_built(&mut self) -> Option<BuiltPart> {
-        let built = self.built.front_mut()?.take()?;
-        self.built.pop_front();
-        self.taken += 1;
-        Some(built)
-    }
 }
 
 /// The workers of one walk, and what they share with the walk.
@@ -346,7 +323,7 @@ impl<'a> WorkerPool<'a> {
                 panic!("a thread of the walk panicked");
             }
             // Parts first, so that the sink has them as soon as it can.
-            if let Some(built) = state.take_built() {
+            if let Some(built) = state.built.take_next() {
                 return Waited::Part(built);
             }
             // A worker fills a slot before it takes this lock to say so.
@@ -399,7 +376,7 @@ impl<'a> WorkerPool<'a> {
 
     /// The next part, if it is built.
     pub fn take_built(&self) -> Option<BuiltPart> {
-        self.lock().take_built()
+        self.lock().built.take_next()
     }
 
     /// Records that the sink took a part of `rows` rows.
@@ -422,7 +399,7 @@ impl<'a> WorkerPool<'a> {
                     // The rows go before the lock is taken.
                     drop(cut_list);
                     let mut state = self.lock();
-                    let next = state.keep_built(number, built);
+                    let next = state.built.keep(number, built);
                     let wake = next && matches!(state.walk, WalkThread::Asleep { .. });
                     drop(state);
                     if wake {

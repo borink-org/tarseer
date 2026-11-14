@@ -50,6 +50,7 @@
 
 pub mod file;
 pub mod frames;
+mod in_order;
 pub mod json;
 pub mod manifest;
 pub mod tape;
