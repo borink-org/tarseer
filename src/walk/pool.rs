@@ -26,7 +26,7 @@ use super::assemble::CutList;
 use super::cut::{Unit, UnitSource};
 use super::reader::Scratch;
 use super::scan::{
-    Added, Finding, Item, Job, LastScan, Rows, Scanned, Scanner, Spares, joined, text_of,
+    AddedScan, Finding, Item, Job, LastScan, Rows, Scanned, Scanner, Spares, joined, text_of,
 };
 use super::{WalkError, WalkOptions, estimate};
 use crate::manifest::{EntryKind, TreePart};
@@ -733,7 +733,7 @@ struct Handover {
     blocks: Vec<Arc<Rows>>,
     // Every scan with the block its rows are in, in the order read, which
     // within a subtree is walk order.
-    scans: Vec<(usize, Added)>,
+    scans: Vec<(usize, AddedScan)>,
     entries: usize,
     // The subtrees read to their end, each for its slot.
     whole: Vec<(Arc<UnitSlot>, SubtreeScans)>,
@@ -775,7 +775,7 @@ impl Handover {
 // every scan with the block its rows are in.
 struct ReadRows {
     blocks: Vec<Arc<Rows>>,
-    scans: Vec<(usize, Added)>,
+    scans: Vec<(usize, AddedScan)>,
 }
 
 impl ReadRows {

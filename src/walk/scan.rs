@@ -410,7 +410,7 @@ struct Offered<'l> {
 }
 
 /// What one scan added to a [`Finding`] that takes several.
-pub(super) struct Added {
+pub(super) struct AddedScan {
     /// The scan's items, by their places in the rows.
     pub items: std::ops::Range<usize>,
     pub bytes: u64,
@@ -618,7 +618,7 @@ impl<'a> Scanner<'a> {
         scratch: &mut Scratch,
         release: &mut dyn FnMut() -> bool,
         found: &mut Finding,
-    ) -> Added {
+    ) -> AddedScan {
         let (items, bytes, count) = (
             found.scanned.items.len(),
             found.scanned.bytes,
@@ -637,7 +637,7 @@ impl<'a> Scanner<'a> {
         if !clean || self.progress.is_some() || (!unreadable && scanned.unreadable.is_some()) {
             self.report(path, scanned, added.clone(), !unreadable);
         }
-        Added {
+        AddedScan {
             plain: found.rest.is_empty()
                 && scanned.unreadable.is_none()
                 && scanned.next.is_none()
