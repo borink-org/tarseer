@@ -23,10 +23,11 @@
 //!
 //! Each worker thread keeps one [`Encoder`], one JSON buffer and one output
 //! buffer, and reuses them for every part. At most twice as many parts as
-//! there are threads are queued, being encoded, waiting for an earlier part,
-//! or with the sink. The walk waits for one of them to be done with, so a
-//! slow encoder or sink stops it from reading ahead. The index holds one entry
-//! for each part, and grows with the walk.
+//! there are worker threads are in flight: queued, being encoded, waiting for
+//! an earlier part, or with the sink. The walk hands out its next part only
+//! when the sink has taken one of them. A slow encoder or a slow sink
+//! therefore stops the walk. The index holds one entry for each part, and
+//! grows with the walk.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -38,10 +39,13 @@ use std::thread;
 use error_stack::{Report, ResultExt as _};
 
 use crate::manifest::{Index, PartEntry, TreePart};
-use crate::walk::{WalkError, WalkOptions, most_threads, reserve_walk_handles, walk_parts};
+use crate::walk::{WalkError, WalkOptions, reserve_walk_handles, walk_parts};
 
 /// The number of worker threads the `tarseer` command uses.
 pub const DEFAULT_THREADS: usize = 2;
+
+// The parts in flight for each worker thread.
+const PARTS_PER_THREAD: usize = 2;
 
 /// The frames could not be written.
 ///
@@ -143,8 +147,9 @@ pub struct Frame {
     pub raw_len: u64,
 }
 
-// A panicking encoder tells the thread that orders the frames, which would
-// otherwise wait for its part while the walk waits for room.
+// Tells the thread that orders the frames that an encoder panicked. That
+// thread would otherwise wait for the encoder's part, and the walk for a
+// permit.
 struct FailedOnPanic<'a>(&'a mpsc::Sender<Result<Encoded, Report<WriteError>>>);
 
 impl Drop for FailedOnPanic<'_> {
@@ -189,7 +194,7 @@ pub fn write_frames(
     let threads = threads.max(1);
     let part_sink = &mut *sink;
     // Before any thread starts: see `reserve_walk_handles`.
-    reserve_walk_handles(most_threads(walk_options));
+    reserve_walk_handles(walk_options);
 
     let (in_order, walked) = thread::scope(|scope| {
         // Bounded, so a walk that outruns encoding waits instead of queueing
@@ -197,10 +202,9 @@ pub fn write_frames(
         let (job_sender, job_receiver) = mpsc::sync_channel::<(usize, TreePart)>(threads);
         let job_receiver = Arc::new(Mutex::new(job_receiver));
         let (done_sender, done_receiver) = mpsc::channel();
-        // One permit for each part that is queued, being encoded, waiting for
-        // an earlier one or with the sink. It comes back once the sink took the
-        // part.
-        let permits = threads * 2;
+        // One permit for each part in flight. The walk takes one to hand out
+        // a part, and it comes back once the sink took the part.
+        let permits = threads * PARTS_PER_THREAD;
         let (permit_sender, permit_receiver) = mpsc::sync_channel(permits);
         for _ in 0..permits {
             permit_sender.send(()).expect("the receiver is here");

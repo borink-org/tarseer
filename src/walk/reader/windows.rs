@@ -42,7 +42,7 @@ pub struct Held {
     entries: Vec<Metadata>,
 }
 
-/// Windows has no limit on handles that a walk comes near.
+/// Does nothing. Windows has no limit on handles that a walk comes near.
 pub fn reserve_handles(_: usize) {}
 
 /// An open directory.
@@ -229,24 +229,3 @@ fn timestamp(ticks: i64) -> Timestamp {
         nanos: u32::try_from(since.rem_euclid(10_000_000) * 100).expect("under a second"),
     }
 }
-
-/// What the process has used. Not measured here, so no worker is added.
-pub struct Usage;
-
-impl Usage {
-    /// Whether [`Usage::sample`] measures anything.
-    pub const MEASURED: bool = false;
-
-    pub fn new() -> Self {
-        Self
-    }
-
-    // The signature is the linux reader's, which reads a file here.
-    #[allow(clippy::unused_self)]
-    pub fn sample(&mut self) -> (std::time::Duration, Option<u64>) {
-        (std::time::Duration::ZERO, None)
-    }
-}
-
-/// Does nothing here.
-pub fn pin(_worker: usize) {}

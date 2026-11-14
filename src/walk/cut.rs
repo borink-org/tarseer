@@ -1,8 +1,7 @@
 // Cutting: the walk in walk order, which decides where parts end. It runs on
 // the calling thread. Without threads it reads each directory itself when it
-// comes to it.
-// With threads it takes what the workers of a `Pool` have read ahead, and the
-// workers build the parts it cuts.
+// comes to it. With threads it takes what the workers of a `WorkerPool` have
+// read ahead, and the workers build the parts it cuts.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -12,7 +11,7 @@ use std::sync::atomic::Ordering;
 use error_stack::{Report, ResultExt as _};
 
 use super::assemble::{CutList, RowRange, RowSource, Subtree};
-use super::pool::{Event, Pool, Slot};
+use super::pool::{BuiltPart, UnitSlot, Waited, WorkerPool};
 use super::reader::Scratch;
 use super::scan::{Item, Job, Scanned, Scanner, joined};
 use super::{Cancelled, OnError, WalkError, WalkOptions, estimate};
@@ -27,8 +26,8 @@ pub(super) enum Unit {
     /// later scans of the rest of it.
     Dir {
         scanned: Scanned,
-        subdirs: Vec<Next>,
-        rest: Vec<Next>,
+        subdirs: Vec<UnitSource>,
+        rest: Vec<UnitSource>,
     },
     /// A directory whose subtree, with its own row, fits a part, read to its
     /// end: the scans of its directories in walk order, its own first, and the
@@ -41,12 +40,12 @@ pub(super) enum Unit {
 }
 
 /// Where a unit comes from.
-pub(super) enum Next {
+pub(super) enum UnitSource {
     /// Nothing has read it: the walk reads it when it comes to it.
     Job(Job),
     /// A worker reads it, or has.
-    Slot(Arc<Slot>),
-    /// Read with its parent.
+    Slot(Arc<UnitSlot>),
+    /// A worker read it with its parent.
     Ready(Box<Unit>),
 }
 
@@ -58,8 +57,8 @@ struct Level {
     next: usize,
     // The units of the subdirectories among the items not visited yet, and
     // those of the rest of this directory.
-    subdirs: std::vec::IntoIter<Next>,
-    rest: std::vec::IntoIter<Next>,
+    subdirs: std::vec::IntoIter<UnitSource>,
+    rest: std::vec::IntoIter<UnitSource>,
     // Length of this directory's relative path in `Walker::path`.
     path_len: usize,
     // Position of its own row; unused at the root, which has none.
@@ -80,7 +79,7 @@ struct Level {
 pub(super) struct Walker<'w> {
     options: &'w WalkOptions<'w>,
     scanner: &'w Scanner<'w>,
-    pool: Option<&'w Pool<'w>>,
+    pool: Option<&'w WorkerPool<'w>>,
     sink: &'w mut Sink<'w>,
     // The rows that are not in a part yet, in walk order. The walk keeps where
     // they are and never copies them.
@@ -107,7 +106,7 @@ impl<'w> Walker<'w> {
     pub fn new(
         options: &'w WalkOptions<'w>,
         scanner: &'w Scanner<'w>,
-        pool: Option<&'w Pool<'w>>,
+        pool: Option<&'w WorkerPool<'w>>,
         sink: &'w mut Sink<'w>,
     ) -> Self {
         Self {
@@ -131,8 +130,8 @@ impl<'w> Walker<'w> {
 
     pub fn run(&mut self, root: &Path) -> Result<(), Report<WalkError>> {
         let first = match self.pool {
-            Some(pool) => Next::Slot(pool.root()),
-            None => Next::Job(Job::root()),
+            Some(pool) => UnitSource::Slot(pool.queue_root()),
+            None => UnitSource::Job(Job::root()),
         };
         let Unit::Dir {
             mut scanned,
@@ -237,7 +236,7 @@ impl<'w> Walker<'w> {
     // Enters the directory at item `index` of `level`.
     fn enter(&mut self, level: usize, index: usize) -> Result<(), Report<WalkError>> {
         let top = &mut self.stack[level];
-        let next = top
+        let source = top
             .subdirs
             .next()
             .expect("a unit for every directory a scan found");
@@ -256,7 +255,7 @@ impl<'w> Walker<'w> {
         let row = self.position;
         self.position += 1;
 
-        match self.take(next)? {
+        match self.take(source)? {
             // Nothing below it can be cut, so it goes into its parent as one.
             Unit::Whole {
                 scans,
@@ -307,16 +306,16 @@ impl<'w> Walker<'w> {
         }
     }
 
-    // The unit of `next`, from wherever it comes.
-    fn take(&mut self, next: Next) -> Result<Unit, Report<WalkError>> {
-        match next {
-            Next::Ready(unit) => Ok(*unit),
-            Next::Slot(slot) => loop {
+    // The unit of `source`, from wherever it comes.
+    fn take(&mut self, source: UnitSource) -> Result<Unit, Report<WalkError>> {
+        match source {
+            UnitSource::Ready(unit) => Ok(*unit),
+            UnitSource::Slot(slot) => loop {
                 if let Some(unit) = self.wait(Some(&slot))? {
                     return Ok(unit);
                 }
             },
-            Next::Job(job) => {
+            UnitSource::Job(job) => {
                 let scanner = self.scanner;
                 let stack = &mut self.stack;
                 // With no handle left, close the directories that the jobs of
@@ -326,8 +325,8 @@ impl<'w> Walker<'w> {
                     for level in stack.iter_mut() {
                         let (subdirs, rest) =
                             (level.subdirs.as_mut_slice(), level.rest.as_mut_slice());
-                        for next in subdirs.iter_mut().chain(rest) {
-                            if let Next::Job(job) = next {
+                        for source in subdirs.iter_mut().chain(rest) {
+                            if let UnitSource::Job(job) = source {
                                 released |= job.release(&scanner.held);
                             }
                         }
@@ -336,26 +335,26 @@ impl<'w> Walker<'w> {
                 });
                 Ok(Unit::Dir {
                     scanned: found.scanned,
-                    subdirs: found.directories.into_iter().map(Next::Job).collect(),
-                    rest: found.rest.into_iter().map(Next::Job).collect(),
+                    subdirs: found.directories.into_iter().map(UnitSource::Job).collect(),
+                    rest: found.rest.into_iter().map(UnitSource::Job).collect(),
                 })
             }
         }
     }
 
-    // Waits for `slot` to be filled, or with no slot for the next part, and
-    // gives the sink each part that is ready meanwhile. Returns the unit once
-    // it is there.
-    fn wait(&mut self, slot: Option<&Arc<Slot>>) -> Result<Option<Unit>, Report<WalkError>> {
+    // Waits a while for `slot` to be filled, or with no slot for the next
+    // part. Returns the unit if it came. A part that came first goes to the
+    // sink, and the caller waits again.
+    fn wait(&mut self, slot: Option<&Arc<UnitSlot>>) -> Result<Option<Unit>, Report<WalkError>> {
         let pool = self.pool.expect("only a walk with threads waits");
-        match pool.wait(slot, self.delivered, self.measuring) {
-            Event::Unit(unit) => Ok(Some(unit)),
-            Event::Part(built) => {
+        match pool.wait_for(slot, self.measuring) {
+            Waited::Unit(unit) => Ok(Some(unit)),
+            Waited::Part(built) => {
                 self.deliver(pool, built)?;
                 Ok(None)
             }
             // Raising the flag wakes nobody, so a wait looks at it now and then.
-            Event::Nothing => match self.options.cancel {
+            Waited::Nothing => match self.options.cancel {
                 Some(cancel) if cancel.load(Ordering::Relaxed) => {
                     Err(Report::new(Cancelled).change_context(WalkError))
                 }
@@ -364,16 +363,17 @@ impl<'w> Walker<'w> {
         }
     }
 
+    // Gives the sink a part that a worker built.
     fn deliver(
         &mut self,
-        pool: &Pool<'_>,
-        built: Result<TreePart, Report<WalkError>>,
+        pool: &WorkerPool<'_>,
+        built: BuiltPart,
     ) -> Result<(), Report<WalkError>> {
         let part = built?;
         let rows = part.len();
         self.delivered += 1;
         (self.sink)(part)?;
-        pool.delivered(rows);
+        pool.rows_delivered(rows);
         Ok(())
     }
 
@@ -382,13 +382,13 @@ impl<'w> Walker<'w> {
     fn read_on(&mut self) -> Result<(), Report<WalkError>> {
         let level = self.stack.len() - 1;
         self.path.truncate(self.stack[level].path_len);
-        let next = self.stack[level]
+        let source = self.stack[level]
             .rest
             .next()
             .expect("a unit for the rest of a directory that has more");
         let Unit::Dir {
             scanned, subdirs, ..
-        } = self.take(next)?
+        } = self.take(source)?
         else {
             unreachable!("a later scan of a directory is never one unit");
         };
@@ -569,10 +569,10 @@ impl<'w> Walker<'w> {
         let Some(pool) = self.pool else {
             return (self.sink)(cut_list.assemble().change_context(WalkError)?);
         };
-        pool.build(self.cuts, cut_list);
+        pool.queue_part(cut_list);
         self.cuts += 1;
         // The parts built by now go to the sink before more are cut.
-        while let Some(built) = pool.built(self.delivered) {
+        while let Some(built) = pool.take_built() {
             self.deliver(pool, built)?;
         }
         Ok(())

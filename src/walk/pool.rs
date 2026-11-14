@@ -1,68 +1,87 @@
 // Workers that read directories ahead of the walk, and build the parts from
 // the cut lists it writes.
 //
-// A worker takes the queued directory that comes first in walk order. While
-// every worker is busy it goes on into the subdirectories it finds, depth
-// first, as the walk would. A subtree that it reads to its end, and that fits a
-// part, becomes one `Unit::Whole`: the walk takes it in without visiting its
-// rows. Where the worker stops, each directory it is inside of becomes a
-// `Unit::Dir`, and the subdirectories it did not enter are queued for any
-// worker. Every directory the walk will ask for has a `Slot`, which the worker
-// that reads it fills.
+// A worker makes the queued scan that comes first in walk order. While every
+// worker is busy it goes on into the subdirectories it finds, depth first, as
+// the walk would. A subtree that it reads to its end, and that fits a part,
+// becomes one `Unit::Whole`: the walk takes it in without visiting its rows.
+// Where the worker stops, each directory it is inside of becomes a
+// `Unit::Dir`. The scans of the subdirectories it did not enter are queued
+// for any worker. Every scan the walk will ask for has a `UnitSlot`, which the
+// worker that makes the scan fills.
 //
-// The rows that have been read and not yet given to the sink are limited. At
-// the limit the workers read only the directory the walk waits for, and below
-// the outermost directory the walk is still measuring, up to one budget more.
+// The rows that have been read and not yet given to the sink are limited. See
+// `RowLimit` for what the workers read at the limit.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 
 use super::assemble::CutList;
-use super::cut::{Next, Unit};
+use super::cut::{Unit, UnitSource};
 use super::reader::Scratch;
-use super::scan::{Added, Finding, Item, Job, Rows, Scanned, Scanner, Spares, joined, text_of};
+use super::scan::{
+    Added, Finding, Item, Job, LastScan, Rows, Scanned, Scanner, Spares, joined, text_of,
+};
 use super::{WalkError, WalkOptions, estimate};
 use crate::manifest::{EntryKind, TreePart};
 
-// The entries a worker reads, in subtrees that fit a part, before it hands
-// over what it read.
-const BUNDLE: usize = 2048;
-// The most queued directories it takes on in that time.
-const STEPS: usize = 64;
-// How many rows one budget is taken to hold, for the limit on rows in flight.
+// The entries after which a worker hands over what it read, where it would
+// otherwise make another queued scan.
+const HANDOVER_ENTRIES: usize = 2048;
+// The most queued scans a worker makes before it hands over what it read.
+const HANDOVER_SCANS: usize = 64;
+// The estimate one row is taken to have, for the limit on rows held.
 const ROW_BYTES: u64 = 64;
+// The budgets whose rows may be held, as the walk without threads holds.
+const BUDGETS_HELD: usize = 2;
+// How long the walk sleeps before it looks at the cancel flag again.
+const CANCEL_CHECKED_EVERY: Duration = Duration::from_millis(50);
 
-type Built = Result<TreePart, Report<WalkError>>;
+/// A part that a worker built, or why it could not be built.
+pub(super) type BuiltPart = Result<TreePart, Report<WalkError>>;
 
 // A place in walk order. A directory's key has one number for each level
 // below the root: `2p + 1` for the subdirectory at place `p` in its parent's
 // listing. A later scan of a directory, from place `p` on, has the
 // directory's key and `2p`, since it finds the subdirectories from there on.
 // Keys compare as walk order does.
-type Key = Arc<[u32]>;
+type WalkKey = Arc<[u32]>;
 
-fn key_below(key: &[u32], place: usize, subdirectory: bool) -> Key {
-    // A listing holds fewer than 2^31 entries: its names fit in 4 GiB.
-    let place = u32::try_from(place).expect("a place in a listing fits 31 bits");
-    key.iter()
-        .copied()
-        .chain([place * 2 + u32::from(subdirectory)])
-        .collect()
+// The key of the subdirectory at `place` in the listing of the directory with
+// key `parent`.
+fn subdirectory_key(parent: &[u32], place: usize) -> WalkKey {
+    key_with(parent, doubled(place) + 1)
 }
 
-/// Where the unit of one queued directory, or of a later scan of one, ends up.
-pub(super) struct Slot {
-    key: Key,
+// The key of the scan that starts at `start` in the listing of the directory
+// with key `directory`.
+fn later_scan_key(directory: &[u32], start: usize) -> WalkKey {
+    key_with(directory, doubled(start))
+}
+
+fn key_with(key: &[u32], last: u32) -> WalkKey {
+    key.iter().copied().chain([last]).collect()
+}
+
+fn doubled(place: usize) -> u32 {
+    // A listing holds fewer than 2^31 entries: its names fit in 4 GiB.
+    u32::try_from(place).expect("a place in a listing fits 31 bits") * 2
+}
+
+/// Where the unit of one queued scan ends up.
+pub(super) struct UnitSlot {
+    key: WalkKey,
     unit: Mutex<Option<Unit>>,
 }
 
-impl Slot {
-    fn new(key: Key) -> Arc<Self> {
+impl UnitSlot {
+    fn new(key: WalkKey) -> Arc<Self> {
         Arc::new(Self {
             key,
             unit: Mutex::new(None),
@@ -81,101 +100,190 @@ impl Slot {
     }
 }
 
-// A queued scan, with the path of its directory and the estimate of the
-// directory's own row: 0 for the root and for a later scan of a directory,
-// which are never read as one unit.
-struct Task {
-    job: Job,
-    path: String,
-    row: u64,
-    slot: Arc<Slot>,
+// What a queued scan reads.
+#[derive(Clone, Copy)]
+enum ScanOf {
+    // The first listing window of the root.
+    Root,
+    // The first listing window of a directory below the root, whose subtree
+    // may fit a part. `row` is the estimate of the directory's own row.
+    Directory { row: u64 },
+    // A later listing window of a directory.
+    LaterWindow,
 }
 
-/// What [`Pool::wait`] ends with.
-pub(super) enum Event {
+// A scan that waits for a worker, with the path of its directory.
+struct QueuedScan {
+    job: Job,
+    path: String,
+    scan_of: ScanOf,
+    slot: Arc<UnitSlot>,
+}
+
+/// What [`WorkerPool::wait_for`] ended with.
+pub(super) enum Waited {
+    /// The unit of the slot the walk waited for.
     Unit(Unit),
-    Part(Built),
-    // Neither came in a while.
+    /// The next part.
+    Part(BuiltPart),
+    /// Neither came before the walk has to look at the cancel flag.
     Nothing,
 }
 
-enum Work {
+// What a worker does next.
+enum Assignment {
+    // Build the part with this number from its cut list.
     Build(usize, CutList),
-    Read(Task),
+    // Make this queued scan, and read on from it.
+    Read(QueuedScan),
+}
+
+// The limit on the rows that are read and not yet given to the sink.
+struct RowLimit {
+    // The most rows the workers read without regard to where the walk is.
+    rows: usize,
+    // How many more they read below the directory the walk measures.
+    measuring_allowance: usize,
+}
+
+impl RowLimit {
+    // Whether the queued scan with key `first` may be made while `held` rows
+    // are held and the walk last waited for `awaited`.
+    //
+    // Below the limit any scan may be made. At the limit, a scan may be made
+    // if its directory is the one the walk waits for, or lies below it. So
+    // may a scan below the outermost directory the walk measures, for up to
+    // the allowance more. What the allowance adds is one subtree, and no more
+    // than a part once the subtree is known to fit one.
+    fn admits(&self, first: &[u32], held: usize, awaited: Option<&Awaited>) -> bool {
+        if held < self.rows {
+            return true;
+        }
+        awaited.is_some_and(|awaited| {
+            first.starts_with(&awaited.key)
+                || (first.starts_with(&awaited.key[..awaited.measuring])
+                    && held < self.rows + self.measuring_allowance)
+        })
+    }
+}
+
+// The slot the walk last waited for.
+struct Awaited {
+    key: WalkKey,
+    // How many of the key's numbers are the key of the outermost directory
+    // the walk was measuring then.
+    measuring: usize,
+}
+
+// Whether the walk sleeps in `WorkerPool::wait_for`, and the slot it sleeps
+// for, if any. It always sleeps for the next part as well.
+#[derive(Default)]
+enum WalkThread {
+    #[default]
+    Awake,
+    Asleep {
+        slot: Option<Arc<UnitSlot>>,
+    },
 }
 
 #[derive(Default)]
 struct State {
-    queue: BTreeMap<Key, Task>,
+    // The scans to make. The first in walk order is made first.
+    queue: BTreeMap<WalkKey, QueuedScan>,
+    // The cut lists to build, each with the number of its part, and how many
+    // the walk has cut.
     cut_lists: VecDeque<(usize, CutList)>,
-    built: HashMap<usize, Built>,
-    // The key of the slot the walk last waited for, and how much of it is
-    // the key of the outermost directory the walk was measuring then.
-    head: Option<(Key, usize)>,
-    // While the walk sleeps: the slot it waits for, by its address, and the
-    // part it gives the sink next.
-    asleep: bool,
-    wants_slot: usize,
-    wants_part: usize,
+    cut: usize,
+    // The parts the walk has not taken yet, from the next one it takes on.
+    // `None` keeps the place of a part that is not built yet. `taken` is how
+    // many the walk has taken, which is the number of the first.
+    built: VecDeque<Option<BuiltPart>>,
+    taken: usize,
+    awaited: Option<Awaited>,
+    walk: WalkThread,
     idle: usize,
-    // Workers between taking a directory and handing over what they read, and
-    // those of them that wait for a descriptor.
+    // Workers between taking a queued scan and handing over what they read,
+    // and those of them that wait for a descriptor.
     reading: usize,
     short_of_handles: usize,
     closed: bool,
     broken: bool,
 }
 
-pub(super) struct Pool<'a> {
+impl State {
+    // Keeps part `number` for the walk. Returns `true` if it is the next part
+    // the walk takes.
+    fn keep_built(&mut self, number: usize, built: BuiltPart) -> bool {
+        let place = number - self.taken;
+        if self.built.len() <= place {
+            self.built.resize_with(place + 1, || None);
+        }
+        self.built[place] = Some(built);
+        place == 0
+    }
+
+    // The next part, if it is built.
+    fn take_built(&mut self) -> Option<BuiltPart> {
+        let built = self.built.front_mut()?.take()?;
+        self.built.pop_front();
+        self.taken += 1;
+        Some(built)
+    }
+}
+
+/// The workers of one walk, and what they share with the walk.
+pub(super) struct WorkerPool<'a> {
     scanner: &'a Scanner<'a>,
     budget: u64,
-    // The most rows that are read and not yet given to the sink, and how many
-    // more there may be below the directory the walk measures.
-    window: usize,
-    measured: usize,
-    held: AtomicUsize,
+    row_limit: RowLimit,
+    // The rows that are read and not yet given to the sink.
+    rows_held: AtomicUsize,
     // How many workers wait for work, for a worker that does not hold the
     // lock. It may be a moment behind.
     idle: AtomicUsize,
     state: Mutex<State>,
-    work: Condvar,
-    ready: Condvar,
-    // Wakes the thread that adds workers, when the walk is closed.
-    closing: Condvar,
+    // What the workers, the walk and the thread that adds workers each sleep
+    // on. The last is woken when the pool is closed.
+    wake_workers: Condvar,
+    wake_walk: Condvar,
+    wake_adder: Condvar,
     spares: Arc<Spares>,
 }
 
-impl<'a> Pool<'a> {
+impl<'a> WorkerPool<'a> {
     pub fn new(scanner: &'a Scanner<'a>, options: &WalkOptions<'_>) -> Self {
-        let rows = usize::try_from(options.budget / ROW_BYTES).unwrap_or(usize::MAX);
+        let budget_rows = usize::try_from(options.budget / ROW_BYTES)
+            .unwrap_or(usize::MAX)
+            .max(1);
         Self {
             scanner,
             budget: options.budget,
-            // Two budgets, as the walk without threads holds, and what every
-            // worker may have read and not handed over.
-            window: rows
-                .max(1)
-                .saturating_mul(2)
-                .saturating_add(options.threads.saturating_mul(BUNDLE)),
-            measured: rows.max(1),
-            held: AtomicUsize::new(0),
+            row_limit: RowLimit {
+                // On top of the budgets, what every worker may have read and
+                // not handed over.
+                rows: budget_rows
+                    .saturating_mul(BUDGETS_HELD)
+                    .saturating_add(options.threads.saturating_mul(HANDOVER_ENTRIES)),
+                measuring_allowance: budget_rows,
+            },
+            rows_held: AtomicUsize::new(0),
             idle: AtomicUsize::new(0),
             state: Mutex::default(),
-            work: Condvar::new(),
-            ready: Condvar::new(),
-            closing: Condvar::new(),
+            wake_workers: Condvar::new(),
+            wake_walk: Condvar::new(),
+            wake_adder: Condvar::new(),
             spares: Arc::default(),
         }
     }
 
-    // A panic elsewhere must not turn into a second one here, least of all
-    // in a destructor, so a poisoned lock is taken as it is.
+    // A poisoned lock is taken as it is. A panic elsewhere must not turn into
+    // a second one here, least of all in a destructor.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn sleep<'s>(&self, state: MutexGuard<'s, State>) -> MutexGuard<'s, State> {
-        self.work
+    fn sleep_until_woken<'s>(&self, state: MutexGuard<'s, State>) -> MutexGuard<'s, State> {
+        self.wake_workers
             .wait(state)
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -183,18 +291,19 @@ impl<'a> Pool<'a> {
     /// Stops the workers. Each returns once its current work is done.
     pub fn close(&self) {
         self.lock().closed = true;
-        self.work.notify_all();
-        self.closing.notify_all();
+        self.wake_workers.notify_all();
+        self.wake_adder.notify_all();
     }
 
-    /// Waits up to `tick`, then says whether directories are queued and no
-    /// worker is idle to take them. `None` once the pool is closed.
-    pub fn short_of_workers(&self, tick: Duration) -> Option<bool> {
+    /// Waits for `time`, or until the pool is closed. Returns whether scans
+    /// are queued and no worker is idle to make them, or `None` once the pool
+    /// is closed.
+    pub fn short_of_workers_after(&self, time: Duration) -> Option<bool> {
         let mut state = self.lock();
         if !state.closed {
             state = self
-                .closing
-                .wait_timeout(state, tick)
+                .wake_adder
+                .wait_timeout(state, time)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
@@ -204,368 +313,396 @@ impl<'a> Pool<'a> {
         Some(state.idle == 0 && !state.queue.is_empty())
     }
 
-    /// Queues the root, and returns the slot of its first scan.
-    pub fn root(&self) -> Arc<Slot> {
-        let slot = Slot::new(Key::default());
-        let task = Task {
+    /// Queues the first scan of the root, and returns its slot.
+    pub fn queue_root(&self) -> Arc<UnitSlot> {
+        let slot = UnitSlot::new(WalkKey::default());
+        let root = QueuedScan {
             job: Job::root(),
             path: String::new(),
-            row: 0,
+            scan_of: ScanOf::Root,
             slot: Arc::clone(&slot),
         };
-        self.lock().queue.insert(Key::default(), task);
-        self.work.notify_one();
+        self.lock().queue.insert(WalkKey::default(), root);
+        self.wake_workers.notify_one();
         slot
     }
 
-    /// Waits a while for `slot` to be filled, or for part `part` to be built,
-    /// and returns what came first. Called by the walk, which measures the
-    /// directory at depth `measuring` and below.
+    /// Waits a while for `slot` to be filled, or for the next part to be
+    /// built, and returns what came first. Called by the walk, which measures
+    /// the directory at depth `measuring` and those below it.
     ///
     /// # Panics
     /// If a worker panicked.
-    pub fn wait(&self, slot: Option<&Arc<Slot>>, part: usize, measuring: usize) -> Event {
+    pub fn wait_for(&self, slot: Option<&Arc<UnitSlot>>, measuring: usize) -> Waited {
         let mut state = self.lock();
-        for waited in [false, true] {
+        for slept in [false, true] {
             if state.broken {
                 drop(state);
                 panic!("a thread of the walk panicked");
             }
             // Parts first, so that the sink has them as soon as it can.
-            if let Some(built) = state.built.remove(&part) {
-                return Event::Part(built);
+            if let Some(built) = state.take_built() {
+                return Waited::Part(built);
             }
             // A worker fills a slot before it takes this lock to say so.
             if let Some(unit) = slot.and_then(|slot| slot.take()) {
-                return Event::Unit(unit);
+                return Waited::Unit(unit);
             }
-            if waited {
+            if slept {
                 break;
             }
             if let Some(slot) = slot
-                && state.head.as_ref().is_none_or(|(key, _)| *key != slot.key)
+                && state
+                    .awaited
+                    .as_ref()
+                    .is_none_or(|awaited| awaited.key != slot.key)
             {
-                state.head = Some((Arc::clone(&slot.key), measuring.min(slot.key.len())));
-                // Workers stopped at the limit may read below the new head.
-                if state.idle > 0 && self.held.load(Ordering::Relaxed) >= self.window {
-                    self.work.notify_all();
+                state.awaited = Some(Awaited {
+                    key: Arc::clone(&slot.key),
+                    measuring: measuring.min(slot.key.len()),
+                });
+                // Workers that stopped at the limit may read for this slot.
+                if state.idle > 0 && self.rows_held.load(Ordering::Relaxed) >= self.row_limit.rows {
+                    self.wake_workers.notify_all();
                 }
             }
-            state.asleep = true;
-            state.wants_slot = slot.map_or(0, |slot| Arc::as_ptr(slot) as usize);
-            state.wants_part = part;
+            state.walk = WalkThread::Asleep {
+                slot: slot.cloned(),
+            };
             state = self
-                .ready
-                .wait_timeout(state, Duration::from_millis(50))
+                .wake_walk
+                .wait_timeout(state, CANCEL_CHECKED_EVERY)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
-            state.asleep = false;
+            state.walk = WalkThread::Awake;
         }
-        Event::Nothing
+        Waited::Nothing
     }
 
-    /// Queues `cut_list` to be built into part `number`.
-    pub fn build(&self, number: usize, cut_list: CutList) {
+    /// Queues `cut_list` to be built into the next part.
+    pub fn queue_part(&self, cut_list: CutList) {
         let mut state = self.lock();
+        let number = state.cut;
+        state.cut += 1;
         state.cut_lists.push_back((number, cut_list));
         let wake = state.idle > 0;
         drop(state);
         if wake {
-            self.work.notify_one();
+            self.wake_workers.notify_one();
         }
     }
 
-    /// Part `number`, if it is built.
-    pub fn built(&self, number: usize) -> Option<Built> {
-        self.lock().built.remove(&number)
+    /// The next part, if it is built.
+    pub fn take_built(&self) -> Option<BuiltPart> {
+        self.lock().take_built()
     }
 
-    /// The sink took a part of `rows` rows.
-    pub fn delivered(&self, rows: usize) {
-        let before = self.held.fetch_sub(rows, Ordering::Relaxed);
+    /// Records that the sink took a part of `rows` rows.
+    pub fn rows_delivered(&self, rows: usize) {
+        let before = self.rows_held.fetch_sub(rows, Ordering::Relaxed);
         // Rows that have gone make room for the workers to read more.
-        if before >= self.window {
-            self.work.notify_all();
+        if before >= self.row_limit.rows {
+            self.wake_workers.notify_all();
         }
     }
 
     /// Runs one worker until the pool is closed.
-    pub fn work(&self) {
+    pub fn run_worker(&self) {
+        let _broken = BreakOnPanic(self);
         let mut scratch = Scratch::default();
-        while let Some(work) = self.next_work() {
-            let broken = BrokenOnPanic(self);
-            match work {
-                Work::Build(number, cut_list) => {
+        while let Some(assignment) = self.next_assignment() {
+            match assignment {
+                Assignment::Build(number, cut_list) => {
                     let built = cut_list.assemble().change_context(WalkError);
                     // The rows go before the lock is taken.
                     drop(cut_list);
                     let mut state = self.lock();
-                    state.built.insert(number, built);
-                    let wake = state.asleep && state.wants_part == number;
+                    let next = state.keep_built(number, built);
+                    let wake = next && matches!(state.walk, WalkThread::Asleep { .. });
                     drop(state);
                     if wake {
-                        self.ready.notify_one();
+                        self.wake_walk.notify_one();
                     }
                 }
-                Work::Read(task) => {
-                    let mut read = Read {
-                        found: Finding::from_spares(&self.spares),
-                        ..Read::default()
-                    };
-                    let mut next = Some(task);
-                    let mut steps = 0;
-                    while let Some(task) = next.take() {
-                        steps += 1;
-                        let stopped = self.read(task, &mut scratch, &mut read);
-                        if !stopped && read.entries < BUNDLE && steps < STEPS {
-                            next = self.take_on();
+                Assignment::Read(first) => {
+                    let mut handover = Handover::new(&self.spares);
+                    let mut next = Some(first);
+                    let mut scans = 0;
+                    while let Some(queued) = next.take() {
+                        scans += 1;
+                        let stopped = self.read_subtree(queued, &mut scratch, &mut handover);
+                        if !stopped && handover.entries < HANDOVER_ENTRIES && scans < HANDOVER_SCANS
+                        {
+                            next = self.take_another_queued();
                         }
                     }
-                    self.hand_over(read);
+                    self.hand_over(handover);
                 }
             }
-            std::mem::forget(broken);
         }
     }
 
     // Waits for work this worker may take, and takes it. Parts come first,
     // since they free rows.
-    fn next_work(&self) -> Option<Work> {
+    fn next_assignment(&self) -> Option<Assignment> {
         let mut state = self.lock();
         loop {
             if state.closed {
                 return None;
             }
             if let Some((number, cut_list)) = state.cut_lists.pop_front() {
-                return Some(Work::Build(number, cut_list));
+                return Some(Assignment::Build(number, cut_list));
             }
-            if self.room(&state)
-                && let Some((_, task)) = state.queue.pop_first()
+            if self.may_read_first_queued(&state)
+                && let Some((_, queued)) = state.queue.pop_first()
             {
                 state.reading += 1;
-                return Some(Work::Read(task));
+                return Some(Assignment::Read(queued));
             }
             state.idle += 1;
             self.idle.store(state.idle, Ordering::Relaxed);
-            state = self.sleep(state);
+            state = self.sleep_until_woken(state);
             state.idle -= 1;
             self.idle.store(state.idle, Ordering::Relaxed);
         }
     }
 
-    // Whether the first queued directory may be read: below the limit on
-    // rows; at it, the directory the walk waits for, and up to one budget more
-    // below the directory it measures. What that adds is one subtree, and no
-    // more than a part once it is known to fit one.
-    fn room(&self, state: &State) -> bool {
-        let held = self.held.load(Ordering::Relaxed);
-        held < self.window
-            || state
-                .queue
-                .first_key_value()
-                .zip(state.head.as_ref())
-                .is_some_and(|((first, _), (key, measured))| {
-                    first.starts_with(key)
-                        || (first.starts_with(&key[..*measured])
-                            && held < self.window + self.measured)
-                })
+    // Whether a scan is queued that the limit on rows lets a worker make.
+    fn may_read_first_queued(&self, state: &State) -> bool {
+        let held = self.rows_held.load(Ordering::Relaxed);
+        state
+            .queue
+            .first_key_value()
+            .is_some_and(|(first, _)| self.row_limit.admits(first, held, state.awaited.as_ref()))
     }
 
-    // One more queued directory for a worker that has read little so far,
-    // while other workers have enough to do and no part waits to be built.
-    fn take_on(&self) -> Option<Task> {
+    // Takes one more queued scan for a worker that has read little so far. It
+    // takes none while a part waits to be built, or while the idle workers
+    // could make every queued scan.
+    fn take_another_queued(&self) -> Option<QueuedScan> {
         let mut state = self.lock();
         if state.closed
             || !state.cut_lists.is_empty()
             || state.queue.len() <= state.idle
-            || !self.room(&state)
+            || !self.may_read_first_queued(&state)
         {
             return None;
         }
-        state.queue.pop_first().map(|(_, task)| task)
+        state.queue.pop_first().map(|(_, queued)| queued)
     }
 
     // Whether a worker may go on into a subdirectory: nobody waits for work,
     // and the rows have room.
-    fn alone(&self) -> bool {
-        self.idle.load(Ordering::Relaxed) == 0 && self.held.load(Ordering::Relaxed) < self.window
+    fn may_enter_subdirectory(&self) -> bool {
+        self.idle.load(Ordering::Relaxed) == 0
+            && self.rows_held.load(Ordering::Relaxed) < self.row_limit.rows
     }
 
-    // Reads the directory of `task`, and while `alone` holds and its subtree
-    // fits a part, everything below it, depth first. Returns `true` where it
-    // stopped short of the end, which ends `read`.
-    fn read(&self, task: Task, scratch: &mut Scratch, read: &mut Read) -> bool {
-        let Task {
+    // Makes the scan `queued`. While `may_enter_subdirectory` holds and the
+    // subtree of its directory fits a part, it also reads everything below
+    // the directory, depth first. Returns `true` if it stopped short of the
+    // subtree's end, which ends the hand-over.
+    fn read_subtree(
+        &self,
+        queued: QueuedScan,
+        scratch: &mut Scratch,
+        handover: &mut Handover,
+    ) -> bool {
+        let QueuedScan {
             job,
-            mut path,
-            row,
+            path,
+            scan_of,
             slot,
-        } = task;
-        // The key of the directory: without the place of a later scan of it.
-        let key = match slot.key.len() {
-            len if row == 0 && len > 0 => slot.key[..len - 1].into(),
-            _ => Arc::clone(&slot.key),
+        } = queued;
+        let mut read = SubtreeRead {
+            // The key of the directory, which a later scan's key ends on the
+            // start of the scan.
+            key: match scan_of {
+                ScanOf::LaterWindow => slot.key[..slot.key.len() - 1].into(),
+                ScanOf::Root | ScanOf::Directory { .. } => Arc::clone(&slot.key),
+            },
+            estimate: match scan_of {
+                ScanOf::Directory { row } => Some(row),
+                ScanOf::Root | ScanOf::LaterWindow => None,
+            },
+            slot,
+            path,
+            levels: Vec::new(),
+            jobs: Vec::new(),
         };
-        let mut frames: Vec<Frame> = Vec::new();
-        // The jobs of the subdirectories of every frame, those of the
-        // innermost last.
-        let mut jobs: Vec<Option<Job>> = Vec::new();
-        let mut total = row;
         let mut next = Some((job, 0));
         loop {
-            if let Some((job, place)) = next.take() {
-                read.make_room(&self.spares);
-                let added = self.scanner.scan_into(
-                    job,
-                    &path,
-                    scratch,
-                    &mut || {
-                        let mut released = false;
-                        for job in jobs.iter_mut().flatten() {
-                            released |= job.release(&self.scanner.held);
-                        }
-                        released || self.release()
-                    },
-                    &mut read.found,
-                );
-                read.entries += added.items.len();
-                self.held.fetch_add(added.count, Ordering::Relaxed);
-                total += added.bytes;
-                let first = jobs.len();
-                jobs.extend(read.found.directories.drain(..).map(Some));
-                let plain = added.plain;
-                frames.push(Frame {
-                    scan: read.scans.len(),
-                    jobs: first,
-                    entered: 0,
-                    next: added.items.start,
-                    end: added.items.end,
-                    path: path.len(),
-                    place,
-                    rest: std::mem::take(&mut read.found.rest),
-                    rows: Below {
-                        scans: 0..0,
-                        bytes: added.bytes,
-                        count: added.count,
-                    },
-                    done: Vec::new(),
-                });
-                read.scans.push((read.blocks.len(), added));
-                // A scan with anything but rows is handed over as it is, since
-                // the walk has to look at what it holds.
-                if !plain || row == 0 || total > self.budget {
-                    break;
-                }
+            if let Some((job, place)) = next.take()
+                && !self.scan_level(&mut read, job, place, scratch, handover)
+            {
+                break;
             }
 
             // Into the next subdirectory, up through those read to the end.
-            let top = frames.last_mut().expect("a directory being read");
-            let (items, text) = read.rows(read.scans[top.scan].0);
+            let top = read.levels.last_mut().expect("a directory being read");
+            let (items, text) = handover.rows(handover.scans[top.scan].0);
             if let Some(index) =
                 (top.next..top.end).find(|&index| matches!(items[index], Item::Directory { .. }))
             {
-                if !self.alone() {
+                if !self.may_enter_subdirectory() {
                     break;
                 }
                 let Item::Directory { name, place, .. } = items[index] else {
                     unreachable!("found as a directory above");
                 };
                 top.next = index + 1;
-                let job = jobs[top.jobs + top.entered]
+                let job = read.jobs[top.first_job + top.entered]
                     .take()
                     .expect("a job for every directory");
                 top.entered += 1;
-                path.truncate(top.path);
-                path.push('/');
-                path.push_str(text_of(text, name));
+                read.path.truncate(top.path_len);
+                read.path.push('/');
+                read.path.push_str(text_of(text, name));
                 next = Some((job, place));
                 continue;
             }
-            let mut frame = frames.pop().expect("checked above");
-            jobs.truncate(frame.jobs);
-            frame.rows.scans = frame.scan..read.scans.len();
-            let Some(above) = frames.last_mut() else {
-                read.whole.push((slot, frame.rows));
+            let mut level = read.levels.pop().expect("checked above");
+            read.jobs.truncate(level.first_job);
+            level.subtree.scans = level.scan..handover.scans.len();
+            let Some(above) = read.levels.last_mut() else {
+                handover.whole.push((read.slot, level.subtree));
                 return false;
             };
-            above.rows.bytes += frame.rows.bytes;
-            above.rows.count += frame.rows.count;
-            above.done.push(frame.rows);
+            above.subtree.bytes += level.subtree.bytes;
+            above.subtree.count += level.subtree.count;
+            above.finished.push(level.subtree);
         }
-        read.stopped = Some(Stopped {
-            slot,
-            key,
-            path,
-            frames,
-            jobs,
-        });
+        handover.stopped = Some(read);
         true
     }
 
-    // Hands over what one worker read: fills the slots, and queues the
-    // directories it did not enter.
-    fn hand_over(&self, read: Read) {
-        let Read {
+    // Makes the scan of `job` and adds a level for it to `read`. The scan's
+    // directory is the one `read` has just entered, at `place` in its
+    // parent's listing. Returns `true` if the worker may read on below the
+    // directory: the scan found nothing but rows, and the subtree still fits
+    // a part.
+    fn scan_level(
+        &self,
+        read: &mut SubtreeRead,
+        job: Job,
+        place: usize,
+        scratch: &mut Scratch,
+        handover: &mut Handover,
+    ) -> bool {
+        handover.make_room(&self.spares);
+        let jobs = &mut read.jobs;
+        let added = self.scanner.scan_into(
+            job,
+            &read.path,
+            scratch,
+            &mut || {
+                let mut released = false;
+                for job in jobs.iter_mut().flatten() {
+                    released |= job.release(&self.scanner.held);
+                }
+                released || self.release_queued_handles()
+            },
+            &mut handover.found,
+        );
+        handover.entries += added.items.len();
+        self.rows_held.fetch_add(added.count, Ordering::Relaxed);
+        let first_job = jobs.len();
+        jobs.extend(handover.found.directories.drain(..).map(Some));
+        read.levels.push(ReadLevel {
+            scan: handover.scans.len(),
+            first_job,
+            entered: 0,
+            next: added.items.start,
+            end: added.items.end,
+            path_len: read.path.len(),
+            place,
+            rest: std::mem::take(&mut handover.found.rest),
+            subtree: SubtreeScans {
+                scans: 0..0,
+                bytes: added.bytes,
+                count: added.count,
+            },
+            finished: Vec::new(),
+        });
+        // A scan with anything but rows is handed over as it is, since the
+        // walk has to look at what it holds.
+        let fits = added.plain
+            && read.estimate.as_mut().is_some_and(|estimate| {
+                *estimate += added.bytes;
+                *estimate <= self.budget
+            });
+        handover.scans.push((handover.blocks.len(), added));
+        fits
+    }
+
+    // Hands over what one worker read: fills the slots, and queues the scans
+    // of the directories it did not enter.
+    fn hand_over(&self, handover: Handover) {
+        let Handover {
             found,
             mut blocks,
             scans,
             whole,
             stopped,
             ..
-        } = read;
-        let (rows, errors, unreadable, next) = found.into_rows();
+        } = handover;
+        let (rows, last) = found.into_rows();
         blocks.push(rows);
-        let read = Taken { blocks, scans };
-        let mut filled: Vec<(Arc<Slot>, Unit)> = whole
+        let read = ReadRows { blocks, scans };
+        let mut filled: Vec<(Arc<UnitSlot>, Unit)> = whole
             .into_iter()
-            .map(|(slot, below)| (slot, read.whole(below)))
+            .map(|(slot, subtree)| (slot, read.whole_unit(subtree)))
             .collect();
-        let mut tasks: Vec<Task> = Vec::new();
+        let mut queued: Vec<QueuedScan> = Vec::new();
         if let Some(stopped) = stopped {
-            // Only the last scan can have failed.
-            let last = (errors, unreadable, next);
-            filled.push(read.stopped(stopped, last, &mut tasks));
+            filled.push(read.stopped_unit(stopped, last, &mut queued));
         }
 
-        let addresses: Vec<usize> = filled
-            .iter()
-            .map(|(slot, _)| Arc::as_ptr(slot) as usize)
+        let filled: Vec<Arc<UnitSlot>> = filled
+            .into_iter()
+            .map(|(slot, unit)| {
+                slot.fill(unit);
+                slot
+            })
             .collect();
-        for (slot, unit) in filled {
-            slot.fill(unit);
-        }
         let mut state = self.lock();
         state.reading -= 1;
-        let added = tasks.len();
-        for task in tasks {
-            state.queue.insert(Arc::clone(&task.slot.key), task);
+        let added = queued.len();
+        for scan in queued {
+            state.queue.insert(Arc::clone(&scan.slot.key), scan);
         }
-        let walk = state.asleep && addresses.contains(&state.wants_slot);
-        // This worker takes one of the new directories itself. Those waiting
-        // for a descriptor may find one now.
-        let wake = added.saturating_sub(1).min(state.idle);
-        let handles = state.short_of_handles > 0;
+        let walk_sleeps_for_one = match &state.walk {
+            WalkThread::Asleep { slot: Some(wanted) } => {
+                filled.iter().any(|slot| Arc::ptr_eq(slot, wanted))
+            }
+            _ => false,
+        };
+        // This worker makes one of the new scans itself. Those waiting for a
+        // descriptor may find one now.
+        let workers_to_wake = added.saturating_sub(1).min(state.idle);
+        let short_of_handles = state.short_of_handles > 0;
         drop(state);
-        if walk {
-            self.ready.notify_one();
+        if walk_sleeps_for_one {
+            self.wake_walk.notify_one();
         }
-        if handles {
-            self.work.notify_all();
+        if short_of_handles {
+            self.wake_workers.notify_all();
         } else {
-            for _ in 0..wake {
-                self.work.notify_one();
+            for _ in 0..workers_to_wake {
+                self.wake_workers.notify_one();
             }
         }
     }
 
-    // Closes the directories that queued jobs hold, for a scan that has no
+    // Closes the directories that queued scans hold, for a scan that has no
     // handle left. With none to close, it waits for another worker to hand
     // over what it read, since a worker holds handles of its own until then.
-    fn release(&self) -> bool {
+    // Returns `false` if there was nothing to close and nobody to wait for.
+    fn release_queued_handles(&self) -> bool {
         let mut state = self.lock();
         let mut released = false;
-        for task in state.queue.values_mut() {
-            released |= task.job.release(&self.scanner.held);
+        for queued in state.queue.values_mut() {
+            released |= queued.job.release(&self.scanner.held);
         }
         if released {
             return true;
@@ -577,146 +714,41 @@ impl<'a> Pool<'a> {
         // for each other.
         state.reading -= 1;
         state.short_of_handles += 1;
-        state = self.sleep(state);
+        state = self.sleep_until_woken(state);
         state.short_of_handles -= 1;
         state.reading += 1;
         true
     }
 }
 
-// What one worker read, now that its rows are shared.
-struct Taken {
-    blocks: Vec<Arc<Rows>>,
-    scans: Vec<(usize, Added)>,
-}
-
-impl Taken {
-    fn scanned(&self, scan: usize) -> Scanned {
-        let (block, added) = &self.scans[scan];
-        Scanned {
-            rows: Arc::clone(&self.blocks[*block]),
-            items: added.items.clone(),
-            errors: Vec::new(),
-            unreadable: None,
-            next: None,
-        }
-    }
-
-    fn whole(&self, below: Below) -> Unit {
-        Unit::Whole {
-            scans: below.scans.map(|scan| self.scanned(scan)).collect(),
-            bytes: below.bytes,
-            count: below.count,
-        }
-    }
-
-    // The directories a worker was inside of where it stopped, each a unit
-    // inside its parent's, and the outermost for its slot. The subdirectories
-    // not entered go to `tasks`. `last` is what the last scan could not read.
-    fn stopped(
-        &self,
-        stopped: Stopped,
-        mut last: (
-            Vec<Option<std::io::Error>>,
-            Option<std::io::Error>,
-            Option<usize>,
-        ),
-        tasks: &mut Vec<Task>,
-    ) -> (Arc<Slot>, Unit) {
-        let Stopped {
-            slot,
-            key,
-            path,
-            frames,
-            mut jobs,
-        } = stopped;
-        let mut keys = vec![key];
-        for frame in &frames[1..] {
-            let above = keys.last().expect("the first key");
-            keys.push(key_below(above, frame.place, true));
-        }
-        // From the innermost directory out.
-        let mut inner: Option<Unit> = None;
-        for (frame, key) in frames.into_iter().zip(keys).rev() {
-            let mut own = self.scanned(frame.scan);
-            if inner.is_none() {
-                (own.errors, own.unreadable, own.next) =
-                    (std::mem::take(&mut last.0), last.1.take(), last.2.take());
-            }
-            let directory = &path[..frame.path];
-            let rows = Arc::clone(&own.rows);
-            let mut done = frame.done.into_iter();
-            let mut subdirs = Vec::new();
-            let found = own
-                .items
-                .clone()
-                .filter_map(|index| match rows.items[index] {
-                    Item::Directory { name, place, .. } => Some((name, place)),
-                    _ => None,
-                });
-            for (nth, (name, place)) in found.enumerate() {
-                if let Some(below) = done.next() {
-                    subdirs.push(Next::Ready(Box::new(self.whole(below))));
-                } else if nth < frame.entered {
-                    let unit = inner.take().expect("the directory being read");
-                    subdirs.push(Next::Ready(Box::new(unit)));
-                } else {
-                    let name = rows.text(name);
-                    let task = Task {
-                        job: jobs[frame.jobs + nth]
-                            .take()
-                            .expect("a job that was not entered"),
-                        path: joined(directory, name),
-                        row: estimate(EntryKind::Directory, name, ""),
-                        slot: Slot::new(key_below(&key, place, true)),
-                    };
-                    subdirs.push(Next::Slot(Arc::clone(&task.slot)));
-                    tasks.push(task);
-                }
-            }
-            let rest = frame
-                .rest
-                .into_iter()
-                .map(|job| {
-                    let task = Task {
-                        slot: Slot::new(key_below(&key, job.start(), false)),
-                        job,
-                        path: directory.to_owned(),
-                        row: 0,
-                    };
-                    let next = Next::Slot(Arc::clone(&task.slot));
-                    tasks.push(task);
-                    next
-                })
-                .collect();
-            inner = Some(Unit::Dir {
-                scanned: own,
-                subdirs,
-                rest,
-            });
-        }
-        (slot, inner.expect("a directory was read"))
-    }
-}
-
-// What one worker read before it hands it over. Every scan shares one set of
-// rows, so a directory costs no allocation of its own.
-#[derive(Default)]
-struct Read {
+// What one worker has read since it last handed over. Every scan shares one
+// set of rows, so a directory costs no allocation of its own.
+struct Handover {
     // The rows being filled, and those filled before them.
     found: Finding,
     blocks: Vec<Arc<Rows>>,
-    // Every scan with the rows it is in, in the order read, which within a
-    // subtree is walk order.
+    // Every scan with the block its rows are in, in the order read, which
+    // within a subtree is walk order.
     scans: Vec<(usize, Added)>,
     entries: usize,
     // The subtrees read to their end, each for its slot.
-    whole: Vec<(Arc<Slot>, Below)>,
+    whole: Vec<(Arc<UnitSlot>, SubtreeScans)>,
     // Where the worker stopped short, if it did.
-    stopped: Option<Stopped>,
+    stopped: Option<SubtreeRead>,
 }
 
-impl Read {
+impl Handover {
+    fn new(spares: &Arc<Spares>) -> Self {
+        Self {
+            found: Finding::from_spares(spares),
+            blocks: Vec::new(),
+            scans: Vec::new(),
+            entries: 0,
+            whole: Vec::new(),
+            stopped: None,
+        }
+    }
+
     // Starts new rows if a scan might not fit in those being filled. Only
     // plain scans came before, so the full rows hold no failure.
     fn make_room(&mut self, spares: &Arc<Spares>) {
@@ -735,58 +767,187 @@ impl Read {
     }
 }
 
-// The scans of a subtree, as a range of `Read::scans`, and the estimate and
-// number of its rows below its own row.
-struct Below {
+// The rows one worker handed over, which the units made of them share, and
+// every scan with the block its rows are in.
+struct ReadRows {
+    blocks: Vec<Arc<Rows>>,
+    scans: Vec<(usize, Added)>,
+}
+
+impl ReadRows {
+    fn scanned(&self, scan: usize) -> Scanned {
+        let (block, added) = &self.scans[scan];
+        Scanned {
+            rows: Arc::clone(&self.blocks[*block]),
+            items: added.items.clone(),
+            errors: Vec::new(),
+            unreadable: None,
+            next: None,
+        }
+    }
+
+    fn whole_unit(&self, subtree: SubtreeScans) -> Unit {
+        Unit::Whole {
+            scans: subtree.scans.map(|scan| self.scanned(scan)).collect(),
+            bytes: subtree.bytes,
+            count: subtree.count,
+        }
+    }
+
+    // The unit of the directory a worker stopped inside of, for its slot. It
+    // holds the unit of each directory below it that the worker was inside
+    // of. The scans of the subdirectories not entered go to `queued`. `last`
+    // is how the worker's last scan ended.
+    fn stopped_unit(
+        &self,
+        stopped: SubtreeRead,
+        last: LastScan,
+        queued: &mut Vec<QueuedScan>,
+    ) -> (Arc<UnitSlot>, Unit) {
+        let SubtreeRead {
+            slot,
+            key,
+            path,
+            levels,
+            mut jobs,
+            ..
+        } = stopped;
+        let mut keys = vec![key];
+        for level in &levels[1..] {
+            let above = keys.last().expect("the first key");
+            keys.push(subdirectory_key(above, level.place));
+        }
+        // From the innermost directory out. The last scan was of the
+        // innermost, and only the last scan can have failed.
+        let mut last = Some(last);
+        let mut inner: Option<Unit> = None;
+        for (level, key) in levels.into_iter().zip(keys).rev() {
+            let mut own = self.scanned(level.scan);
+            if let Some(last) = last.take() {
+                (own.errors, own.unreadable, own.next) = (last.errors, last.unreadable, last.next);
+            }
+            let directory = &path[..level.path_len];
+            let rows = Arc::clone(&own.rows);
+            let mut finished = level.finished.into_iter();
+            let mut subdirs = Vec::new();
+            let found = own
+                .items
+                .clone()
+                .filter_map(|index| match rows.items[index] {
+                    Item::Directory { name, place, .. } => Some((name, place)),
+                    _ => None,
+                });
+            for (nth, (name, place)) in found.enumerate() {
+                if let Some(subtree) = finished.next() {
+                    subdirs.push(UnitSource::Ready(Box::new(self.whole_unit(subtree))));
+                } else if nth < level.entered {
+                    let unit = inner.take().expect("the directory being read");
+                    subdirs.push(UnitSource::Ready(Box::new(unit)));
+                } else {
+                    let name = rows.text(name);
+                    let scan = QueuedScan {
+                        job: jobs[level.first_job + nth]
+                            .take()
+                            .expect("a job that was not entered"),
+                        path: joined(directory, name),
+                        scan_of: ScanOf::Directory {
+                            row: estimate(EntryKind::Directory, name, ""),
+                        },
+                        slot: UnitSlot::new(subdirectory_key(&key, place)),
+                    };
+                    subdirs.push(UnitSource::Slot(Arc::clone(&scan.slot)));
+                    queued.push(scan);
+                }
+            }
+            let rest = level
+                .rest
+                .into_iter()
+                .map(|job| {
+                    let scan = QueuedScan {
+                        slot: UnitSlot::new(later_scan_key(&key, job.start())),
+                        job,
+                        path: directory.to_owned(),
+                        scan_of: ScanOf::LaterWindow,
+                    };
+                    let source = UnitSource::Slot(Arc::clone(&scan.slot));
+                    queued.push(scan);
+                    source
+                })
+                .collect();
+            inner = Some(Unit::Dir {
+                scanned: own,
+                subdirs,
+                rest,
+            });
+        }
+        (slot, inner.expect("a directory was read"))
+    }
+}
+
+// The scans of a subtree, as a range of `Handover::scans`, and the estimate
+// and number of its rows below its own row.
+struct SubtreeScans {
     scans: Range<usize>,
     bytes: u64,
     count: usize,
 }
 
-struct Stopped {
-    slot: Arc<Slot>,
+// A worker's read of the subtree below one queued scan, while it goes on and
+// where it stopped short of the subtree's end.
+struct SubtreeRead {
+    slot: Arc<UnitSlot>,
     // The key of the outermost directory.
-    key: Key,
+    key: WalkKey,
     // The path of the innermost directory, which those of the others begin.
     path: String,
-    frames: Vec<Frame>,
+    // The directories the worker is inside of, the outermost first.
+    levels: Vec<ReadLevel>,
+    // The jobs of the subdirectories of every level, those of the innermost
+    // last.
     jobs: Vec<Option<Job>>,
+    // The estimate of the outermost directory's row and of the rows read
+    // below it. `None` for a subtree that is never taken in whole: the
+    // root's, and what a later listing window of a directory holds.
+    estimate: Option<u64>,
 }
 
-// A directory that `Pool::read` is inside of.
-struct Frame {
-    // Its scan in `Read::scans`, and where the jobs of its subdirectories
-    // start in the reader's jobs.
+// A directory that `WorkerPool::read_subtree` is inside of.
+struct ReadLevel {
+    // Its scan in `Handover::scans`, and where the jobs of its subdirectories
+    // start in the jobs of every level.
     scan: usize,
-    jobs: usize,
-    // How many of its subdirectories were entered, and the next item to look
-    // at, and the end of its items.
+    first_job: usize,
+    // How many of its subdirectories were entered, the next item to look at,
+    // and the end of its items.
     entered: usize,
     next: usize,
     end: usize,
     // The length of its path, and its place in its parent's listing.
-    path: usize,
+    path_len: usize,
     place: usize,
     // The scans of the rest of a directory that one scan did not read.
     rest: Vec<Job>,
     // Its rows and those below it read so far, and each subdirectory read to
     // its end, in order.
-    rows: Below,
-    done: Vec<Below>,
+    subtree: SubtreeScans,
+    finished: Vec<SubtreeScans>,
 }
 
 // Tells the walk that a worker panicked, so that it does not wait for what
-// will not come. Forgotten when the work returns.
-struct BrokenOnPanic<'p, 'a>(&'p Pool<'a>);
+// will not come.
+struct BreakOnPanic<'p, 'a>(&'p WorkerPool<'a>);
 
-impl Drop for BrokenOnPanic<'_, '_> {
+impl Drop for BreakOnPanic<'_, '_> {
     fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
         let mut state = self.0.lock();
         state.broken = true;
         state.closed = true;
         drop(state);
-        self.0.ready.notify_all();
-        self.0.work.notify_all();
-        self.0.closing.notify_all();
+        self.0.wake_walk.notify_all();
+        self.0.wake_workers.notify_all();
+        self.0.wake_adder.notify_all();
     }
 }

@@ -253,11 +253,13 @@ pub(super) struct Spares(Mutex<Vec<(String, Vec<Item>)>>);
 
 impl Spares {
     const KEPT: usize = 16;
-    // The items and bytes of text of one block, and the room a scan needs: at
-    // most `WINDOW_ENTRIES` items, and names that are rarely longer than this.
-    const ITEMS: usize = 4 * WINDOW_ENTRIES;
-    const TEXT: usize = 256 << 10;
-    const TEXT_ROOM: usize = 32 << 10;
+    // The items one block holds: four full listing windows.
+    const BLOCK_ITEMS: usize = 4 * WINDOW_ENTRIES;
+    // The bytes of text one block holds.
+    const BLOCK_TEXT: usize = 256 << 10;
+    // The bytes of text a block keeps free for the next scan. The names of
+    // one listing window are rarely longer.
+    const SCAN_TEXT: usize = 32 << 10;
 
     fn keep(&self, mut text: String, mut items: Vec<Item>) {
         text.clear();
@@ -418,6 +420,15 @@ pub(super) struct Added {
     pub plain: bool,
 }
 
+/// How the last scan of a [`Finding`] that took several ended: what
+/// [`Scanned::errors`], [`Scanned::unreadable`] and [`Scanned::next`] hold for
+/// that scan.
+pub(super) struct LastScan {
+    pub errors: Vec<Option<io::Error>>,
+    pub unreadable: Option<io::Error>,
+    pub next: Option<usize>,
+}
+
 impl Finding {
     /// An empty finding in buffers that `spares` kept, if it has any, and
     /// whose rows give their buffers back to it.
@@ -439,34 +450,28 @@ impl Finding {
         }
     }
 
-    /// The items found so far, and the text their spans name.
+    /// The items found so far.
     pub fn items(&self) -> &[Item] {
         &self.scanned.items
+    }
+
+    /// The text that the spans of the items found so far name.
+    pub fn text(&self) -> &str {
+        &self.scanned.text
     }
 
     /// Whether another scan fits in this block.
     pub fn has_room(&self) -> bool {
         let Reading { text, items, .. } = &self.scanned;
         items.is_empty()
-            || (items.len() + WINDOW_ENTRIES <= Spares::ITEMS
-                && text.len() + Spares::TEXT_ROOM <= Spares::TEXT)
+            || (items.len() + WINDOW_ENTRIES <= Spares::BLOCK_ITEMS
+                && text.len() + Spares::SCAN_TEXT <= Spares::BLOCK_TEXT)
     }
 
-    pub fn text(&self) -> &str {
-        &self.scanned.text
-    }
-
-    /// Ends a finding that took several scans. Returns their rows, and what
-    /// the last scan could not read. Only the last can have that: the caller
-    /// stops at a scan that is not plain.
-    pub fn into_rows(
-        self,
-    ) -> (
-        Arc<Rows>,
-        Vec<Option<io::Error>>,
-        Option<io::Error>,
-        Option<usize>,
-    ) {
+    /// Ends a finding that took several scans. Returns their rows, and how
+    /// the last scan ended. Only the last can have failed: the caller stops
+    /// at a scan that is not plain.
+    pub fn into_rows(self) -> (Arc<Rows>, LastScan) {
         let Reading {
             text,
             items,
@@ -480,7 +485,12 @@ impl Finding {
             items,
             spares: self.spares,
         };
-        (Arc::new(rows), errors, unreadable, next)
+        let last = LastScan {
+            errors,
+            unreadable,
+            next,
+        };
+        (Arc::new(rows), last)
     }
 
     fn finish(self) -> Found {

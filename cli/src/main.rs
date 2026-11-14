@@ -72,13 +72,13 @@ fn main() -> ExitCode {
             Arg::new("walk-threads")
                 .long("walk-threads")
                 .value_parser(value_parser!(usize))
-                .help("Threads that read directories; 0 walks on the calling thread alone [default: one per processor]"),
+                .help("Threads that read directories ahead of the walk; with 0 the walk reads them itself [default: one per processor]"),
         )
         .arg(
             Arg::new("max-walk-threads")
                 .long("max-walk-threads")
                 .value_parser(value_parser!(usize))
-                .help("Most walk threads while the walk waits on storage [default: 4 × --walk-threads]"),
+                .help("The most walk threads, which the walk grows to while it waits on storage, on Linux [default: 4 × --walk-threads]"),
         )
         .arg(
             Arg::new("metadata")
@@ -102,10 +102,7 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| {
                 std::thread::available_parallelism().map_or(0, std::num::NonZero::get)
             }),
-        max_threads: matches
-            .get_one::<usize>("max-walk-threads")
-            .copied()
-            .unwrap_or(0),
+        max_threads: matches.get_one::<usize>("max-walk-threads").copied(),
         metadata: match matches.get_one::<String>("metadata").map(String::as_str) {
             Some("kinds") => Metadata::Kinds,
             _ => Metadata::Full,
