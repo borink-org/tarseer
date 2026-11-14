@@ -76,7 +76,7 @@ pub(crate) fn reserve_walk_handles(options: &WalkOptions<'_>) {
     reader::reserve_handles(
         HANDLES_PER_THREAD
             .saturating_mul(threads)
-            .saturating_add(scan::MAX_HELD + OTHER_HANDLES),
+            .saturating_add(scan::MAX_HELD_DIRECTORIES + OTHER_HANDLES),
     );
 }
 

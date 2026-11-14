@@ -9,7 +9,7 @@ use std::path::Path;
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Statx, StatxFlags};
 
-use super::{Kind, Listed, Listing, Spare, Stat};
+use super::{DirectoryListing, ListedEntry, ListedKind, ListingBuffers, Stat};
 use crate::manifest::Timestamp;
 
 // The longest path Linux takes, with its NUL.
@@ -23,24 +23,25 @@ const WANTED: StatxFlags = StatxFlags::TYPE
 
 /// Where `getdents64` writes. One buffer serves every directory, because a
 /// listing is copied out of it before the next directory is read.
-pub struct Scratch {
+pub struct ReaderScratch {
     buffer: Vec<MaybeUninit<u8>>,
-    /// See [`Spare`].
-    pub spare: Spare,
+    /// See [`ListingBuffers`].
+    pub spare: ListingBuffers,
 }
 
-impl Default for Scratch {
+impl Default for ReaderScratch {
     fn default() -> Self {
         Self {
             // 32 KiB, the size glibc reads directories with.
             buffer: vec![MaybeUninit::uninit(); 32 << 10],
-            spare: Spare::default(),
+            spare: ListingBuffers::default(),
         }
     }
 }
 
+/// What this reader keeps of each listed entry: nothing.
 #[derive(Default)]
-pub struct Held;
+pub struct ReaderData;
 
 /// Makes the process's table of descriptors large enough for `handles`
 /// descriptors, before the walk starts its threads.
@@ -84,7 +85,7 @@ impl Directory {
     }
 
     /// Opens the directory `listed` names inside this one.
-    pub fn open_child(&self, listed: &Listed, listing: &Listing) -> io::Result<Self> {
+    pub fn open_child(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Self> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let name = c_name(listed, listing.names());
         let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty())?;
@@ -117,8 +118,8 @@ impl Directory {
     /// listing's place, so one listing of it runs at a time.
     // The signature is the portable reader's, which can fail here.
     #[allow(clippy::unnecessary_wraps)]
-    pub fn list(&mut self, scratch: &mut Scratch) -> io::Result<Listing> {
-        let mut listing = Listing::from_spare(&mut scratch.spare);
+    pub fn list(&mut self, scratch: &mut ReaderScratch) -> io::Result<DirectoryListing> {
+        let mut listing = DirectoryListing::in_buffers(&mut scratch.spare);
         let mut raw = RawDir::new(&self.fd, &mut scratch.buffer);
         while let Some(entry) = raw.next() {
             let entry = match entry {
@@ -133,7 +134,7 @@ impl Directory {
                 continue;
             }
             let kind = kind_of(entry.file_type());
-            let Some(listed) = Listed::new(listing.names_mut(), name, kind, 0) else {
+            let Some(listed) = ListedEntry::new(listing.names_mut(), name, kind, 0) else {
                 let error = io::Error::other("the listing is larger than 4 GiB");
                 listing.failures.push((error, None, "listing"));
                 break;
@@ -146,7 +147,7 @@ impl Directory {
 
     /// Reads the metadata of `listed`, without following a symlink.
     #[inline]
-    pub fn stat(&self, listed: &Listed, listing: &Listing) -> io::Result<Stat> {
+    pub fn stat(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Stat> {
         let name = c_name(listed, listing.names());
         let stat = rustix::fs::statx(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW, WANTED)?;
         converted(&stat)
@@ -163,8 +164,8 @@ impl Directory {
     /// and appends nothing, if the target is not UTF-8.
     pub fn read_link(
         &self,
-        listed: &Listed,
-        listing: &Listing,
+        listed: &ListedEntry,
+        listing: &DirectoryListing,
         into: &mut String,
     ) -> io::Result<bool> {
         let name = c_name(listed, listing.names());
@@ -198,19 +199,19 @@ pub fn stat_fd(fd: rustix::fd::BorrowedFd<'_>) -> io::Result<Stat> {
     converted(&stat)
 }
 
-fn c_name<'n>(listed: &Listed, names: &'n [u8]) -> &'n CStr {
+fn c_name<'n>(listed: &ListedEntry, names: &'n [u8]) -> &'n CStr {
     let start = listed.start as usize;
     let end = start + listed.len as usize + 1;
     CStr::from_bytes_with_nul(&names[start..end]).expect("a NUL after every listed name")
 }
 
-fn kind_of(file_type: FileType) -> Kind {
+fn kind_of(file_type: FileType) -> ListedKind {
     match file_type {
-        FileType::RegularFile => Kind::File,
-        FileType::Directory => Kind::Directory,
-        FileType::Symlink => Kind::Symlink { directory: None },
-        FileType::Unknown => Kind::Unknown,
-        _ => Kind::Special,
+        FileType::RegularFile => ListedKind::File,
+        FileType::Directory => ListedKind::Directory,
+        FileType::Symlink => ListedKind::Symlink { directory: None },
+        FileType::Unknown => ListedKind::Unknown,
+        _ => ListedKind::Special,
     }
 }
 

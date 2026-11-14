@@ -77,7 +77,7 @@ pub fn read_metadata(root: &Path, part: &mut TreePart) -> io::Result<usize> {
 #[cfg(unix)]
 pub fn read_file_metadata(file: impl std::os::fd::AsFd, row: &mut FileRow) -> io::Result<()> {
     let stat = super::reader::stat_fd(file.as_fd())?;
-    if stat.kind != super::reader::Kind::File {
+    if stat.kind != super::reader::ListedKind::File {
         return Err(io::Error::other("the open file is not a regular file"));
     }
     row.size = stat.size;

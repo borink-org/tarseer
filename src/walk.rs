@@ -132,7 +132,7 @@ use self::cut::Walker;
 pub use self::fill::read_file_metadata;
 pub use self::fill::read_metadata;
 use self::pool::WorkerPool;
-use self::reader::{Kind, Listed};
+use self::reader::{ListedEntry, ListedKind};
 use self::scan::Scanner;
 pub(crate) use self::threads::reserve_walk_handles;
 
@@ -208,7 +208,7 @@ pub struct Candidate<'a> {
 /// The entries of one directory, sorted by name.
 #[derive(Clone, Copy)]
 pub struct Listing<'a> {
-    entries: &'a [Listed],
+    entries: &'a [ListedEntry],
     names: &'a [u8],
 }
 
@@ -217,8 +217,8 @@ impl<'a> Listing<'a> {
     /// binary search over the sorted names.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        reader::Listing::find(self.entries, self.names, name.as_bytes())
-            .is_some_and(|found| self.entries[found].kind != Kind::NonUtf8)
+        reader::DirectoryListing::find(self.entries, self.names, name.as_bytes())
+            .is_some_and(|found| self.entries[found].kind != ListedKind::NonUtf8)
     }
 
     /// Returns every name that is UTF-8, in sorted order.
@@ -226,7 +226,7 @@ impl<'a> Listing<'a> {
         let names = self.names;
         self.entries
             .iter()
-            .filter(|entry| entry.kind != Kind::NonUtf8)
+            .filter(|entry| entry.kind != ListedKind::NonUtf8)
             .filter_map(move |entry| std::str::from_utf8(entry.name(names)).ok())
     }
 

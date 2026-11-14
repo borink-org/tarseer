@@ -5,11 +5,12 @@
 // what it skipped and tells the progress receiver what it found.
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use super::reader::{self, Directory, Kind, Listed, Scratch};
+use super::reader::{self, Directory, DirectoryListing, ListedEntry, ListedKind, ReaderScratch};
 use super::{
     Candidate, Filter, Listing, Metadata, OnError, Progress, SkipReason, Skips, WalkOptions,
     estimate,
@@ -17,28 +18,28 @@ use super::{
 use crate::manifest::{EntryKind, Timestamp};
 
 /// The most open directories that waiting jobs may hold between them.
-pub(super) const MAX_HELD: usize = 128;
+pub(super) const MAX_HELD_DIRECTORIES: usize = 128;
 
-/// The most entries one scan reads: the size of a listing window. A directory
-/// with more is read by several scans, one for each window, which can run on
-/// different threads. The walk never holds the
-/// metadata of more than this many of its entries at once.
+/// The most entries one scan reads, which is the size of a listing window. A
+/// directory with more is read by several scans, one for each window, and
+/// they can run on different threads. The walk never holds the metadata of
+/// more than this many of a directory's entries at once.
 pub(super) const WINDOW_ENTRIES: usize = 1024;
 
 /// The most subdirectories in one listing window. A scan opens each directory
-/// it finds, and a directory with more is read by several scans, so that other
-/// threads open the rest: opening a directory whose record is not cached
-/// waits for storage, and one thread would open them one at a time.
+/// it finds, and that waits for storage when the directory's record is not
+/// cached. A directory with more subdirectories is read by several scans, so
+/// that several threads open them at once.
 pub(super) const WINDOW_DIRECTORIES: usize = 64;
 
 // Where the listing window of `listing` that starts at `start` ends: after
 // `WINDOW_ENTRIES` entries or `WINDOW_DIRECTORIES` directories, whichever
 // comes first.
-fn window_end(listing: &reader::Listing, start: usize) -> usize {
+fn window_end(listing: &DirectoryListing, start: usize) -> usize {
     let mut directories = 0;
     let limit = listing.entries.len().min(start + WINDOW_ENTRIES);
     for (place, entry) in listing.entries[start..limit].iter().enumerate() {
-        if entry.kind == Kind::Directory {
+        if entry.kind == ListedKind::Directory {
             directories += 1;
             if directories == WINDOW_DIRECTORIES {
                 return start + place + 1;
@@ -53,58 +54,51 @@ fn window_end(listing: &reader::Listing, start: usize) -> usize {
 /// A job holds neither the path of its directory nor its place in the walk.
 /// Whoever makes the scan knows both, and a walk would otherwise allocate
 /// twice for every directory it finds.
-pub(super) struct Job {
-    pub work: Work,
-}
-
-pub(super) enum Work {
+pub(super) enum ScanJob {
     /// Open and list a directory, and read its first listing window.
-    Directory {
-        /// The directory, if the scan of its parent could open it and the
-        /// limit on held directories allowed. Otherwise this scan opens it by
-        /// the path it is given.
-        opened: Option<Directory>,
-        /// Why the directory could not be opened, if its parent's scan found
-        /// out.
-        refused: Option<io::Error>,
-    },
+    FirstWindow(OpenedAhead),
     /// Read the listing window that starts at `start` of a directory that an
     /// earlier scan listed.
-    Rest {
+    LaterWindow {
         listed: Arc<ListedDirectory>,
         start: usize,
     },
 }
 
-impl Job {
+/// What the scan of a directory's parent did to open the directory ahead of
+/// the directory's own scan.
+pub(super) enum OpenedAhead {
+    /// It opened the directory, and the job holds it.
+    Open(Directory),
+    /// It could not open the directory.
+    Refused(io::Error),
+    /// It did not open the directory, because too many were held, or the job
+    /// closed it again. The scan opens it by the path it is given.
+    NotOpened,
+}
+
+impl ScanJob {
     /// The job of the root.
     pub fn root() -> Self {
-        Self {
-            work: Work::Directory {
-                opened: None,
-                refused: None,
-            },
-        }
+        Self::FirstWindow(OpenedAhead::NotOpened)
     }
 
     /// Where in its directory's listing this scan starts.
-    pub fn start(&self) -> usize {
-        match &self.work {
-            Work::Directory { .. } => 0,
-            Work::Rest { start, .. } => *start,
+    pub fn window_start(&self) -> usize {
+        match self {
+            Self::FirstWindow { .. } => 0,
+            Self::LaterWindow { start, .. } => *start,
         }
     }
 
     /// Closes the directory this job holds for its scan, if it holds one that
     /// the scan can open again. Returns `true` if it did.
-    pub fn release(&mut self, held: &Held) -> bool {
-        match &mut self.work {
-            Work::Directory { opened, .. } if Directory::HOLDS_A_HANDLE => {
-                let released = opened.take().is_some();
-                if released {
-                    held.let_go();
-                }
-                released
+    pub fn close_held_directory(&mut self, held: &HeldDirectories) -> bool {
+        match self {
+            Self::FirstWindow(ahead @ OpenedAhead::Open(_)) if Directory::HOLDS_A_HANDLE => {
+                *ahead = OpenedAhead::NotOpened;
+                held.let_go();
+                true
             }
             _ => false,
         }
@@ -115,7 +109,7 @@ impl Job {
 pub(super) struct ListedDirectory {
     path: String,
     directory: Directory,
-    listing: reader::Listing,
+    listing: DirectoryListing,
 }
 
 // A directory that is being read: its path relative to the root, which is
@@ -123,7 +117,7 @@ pub(super) struct ListedDirectory {
 struct Within<'a> {
     path: &'a str,
     directory: &'a Directory,
-    listing: &'a reader::Listing,
+    listing: &'a DirectoryListing,
     // Where the listing's names are in the text of the rows, if the scan
     // copied them there all at once. A name's span is then known without a
     // copy of its own.
@@ -142,77 +136,80 @@ impl ListedDirectory {
     }
 }
 
-/// What one scan returns.
-pub(super) struct Found {
-    pub scanned: Scanned,
-    /// One job for each directory among the items, in walk order.
-    pub directories: Vec<Job>,
-    /// The scans of the rest of the directory, in walk order.
-    pub rest: Vec<Job>,
+/// What [`Scanner::scan`] returns.
+pub(super) struct ScanOutput {
+    pub scan: DirectoryScan,
+    /// One job for each directory among the scan's items, in walk order.
+    pub subdirectories: Vec<ScanJob>,
+    /// The jobs of the directory's later listing windows, in walk order.
+    pub later_windows: Vec<ScanJob>,
 }
 
-// A scan's result while it is being made.
+/// The scans that one thread makes into the same rows, one after another,
+/// while they are being made. [`Scanner::scan_into`] adds a scan.
 #[derive(Default)]
-pub(super) struct Finding {
-    scanned: Reading,
-    /// One job for each directory among the items, in walk order.
-    pub directories: Vec<Job>,
-    /// The scans of the rest of the directory, in walk order.
-    pub rest: Vec<Job>,
+pub(super) struct ScanBatch {
+    reading: Reading,
+    /// One job for each directory among the items of the scans added since
+    /// the caller last emptied this, in walk order.
+    pub subdirectories: Vec<ScanJob>,
+    /// The jobs of the later listing windows of the directory last scanned,
+    /// in walk order.
+    pub later_windows: Vec<ScanJob>,
     // Where the buffers of the rows go when nothing needs them any more.
-    spares: Option<Arc<Spares>>,
+    spares: Option<Arc<SpareRowBuffers>>,
 }
 
-/// A range of [`Scanned::text`].
+/// A range of [`ScanRows::text`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Span {
+pub(super) struct TextSpan {
     start: u32,
     len: u32,
 }
 
-impl Span {
+impl TextSpan {
     /// The length of the text, in bytes.
     pub const fn len(self) -> usize {
         self.len as usize
     }
 }
 
-/// One thing a scan found, in walk order.
+/// One thing a scan found. A scan's items are in walk order.
 #[derive(Clone, Copy)]
-pub(super) enum Item {
+pub(super) enum ScanItem {
     File {
-        name: Span,
+        name: TextSpan,
         size: u64,
         mtime: Option<Timestamp>,
         mode: u32,
     },
     Symlink {
-        name: Span,
-        target: Span,
+        name: TextSpan,
+        target: TextSpan,
         mtime: Option<Timestamp>,
         directory: Option<bool>,
     },
     /// The nth directory of a scan belongs to the nth job the scan returned.
     /// `place` is where the listing has it, which its job's key is made of.
     Directory {
-        name: Span,
+        name: TextSpan,
         place: usize,
         mtime: Option<Timestamp>,
         mode: u32,
     },
     /// An entry the walk does not record. Its name is lossy if it was not
     /// UTF-8.
-    Skipped { name: Span, reason: SkipReason },
+    Skipped { name: TextSpan, reason: SkipReason },
     /// An entry that could not be read: its name if that is known, what could
-    /// not be read, and the error's place in [`Scanned::errors`].
+    /// not be read, and the error's place in [`DirectoryScan::errors`].
     Failed {
-        name: Option<Span>,
+        name: Option<TextSpan>,
         what: &'static str,
         error: u32,
     },
 }
 
-impl Item {
+impl ScanItem {
     /// Returns `true` if the walk records this item as a row.
     pub fn is_row(&self) -> bool {
         matches!(
@@ -222,16 +219,17 @@ impl Item {
     }
 }
 
-/// The rows a scan found, which parts are later built from. Several parts can
-/// share them, so they do not change once the scan is done.
+/// The items that one or more scans found, and the text of their names and
+/// link targets. Parts are built from them. Several parts can share them, so
+/// they do not change once the scans are done.
 #[derive(Default)]
-pub(super) struct Rows {
+pub(super) struct ScanRows {
     pub text: String,
-    pub items: Vec<Item>,
-    spares: Option<Arc<Spares>>,
+    pub items: Vec<ScanItem>,
+    spares: Option<Arc<SpareRowBuffers>>,
 }
 
-impl Drop for Rows {
+impl Drop for ScanRows {
     fn drop(&mut self) {
         if let Some(spares) = &self.spares {
             spares.keep(
@@ -242,16 +240,18 @@ impl Drop for Rows {
     }
 }
 
-/// The buffers of rows that nothing needs any more, for the next read to fill.
-/// A read's buffers grow up to a block, and a read that fills one goes on in
-/// the next; kept buffers come back at their size, so they rarely grow again.
-/// Growing copies what they hold, and an allocator may copy it into memory it
-/// has not touched yet; a block allocated whole would cost a read of a few
-/// rows as much as a large one. At most [`Spares::KEPT`] are kept.
+/// The buffers of rows that nothing needs any more, for the next scans to
+/// fill. At most [`SpareRowBuffers::KEPT`] are kept.
+///
+/// The buffers of a [`ScanBatch`] grow up to one block, and a batch that
+/// fills a block goes on in the next. Kept buffers come back at the size they
+/// grew to, so they rarely grow again. Growing copies what a buffer holds,
+/// and an allocator may copy it into memory it has not touched yet. A block
+/// allocated whole would cost a batch of a few rows as much as a large one.
 #[derive(Default)]
-pub(super) struct Spares(Mutex<Vec<(String, Vec<Item>)>>);
+pub(super) struct SpareRowBuffers(Mutex<Vec<(String, Vec<ScanItem>)>>);
 
-impl Spares {
+impl SpareRowBuffers {
     const KEPT: usize = 16;
     // The items one block holds: four full listing windows.
     const BLOCK_ITEMS: usize = 4 * WINDOW_ENTRIES;
@@ -261,7 +261,7 @@ impl Spares {
     // one listing window are rarely longer.
     const SCAN_TEXT: usize = 32 << 10;
 
-    fn keep(&self, mut text: String, mut items: Vec<Item>) {
+    fn keep(&self, mut text: String, mut items: Vec<ScanItem>) {
         text.clear();
         items.clear();
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -271,24 +271,24 @@ impl Spares {
     }
 }
 
-impl Rows {
-    pub fn text(&self, span: Span) -> &str {
+impl ScanRows {
+    pub fn text(&self, span: TextSpan) -> &str {
         text_of(&self.text, span)
     }
 }
 
 /// The part of `text` that `span` names.
-pub(super) fn text_of(text: &str, span: Span) -> &str {
+pub(super) fn text_of(text: &str, span: TextSpan) -> &str {
     &text[span.start as usize..(span.start + span.len) as usize]
 }
 
-/// What a scan found in one directory.
-pub(super) struct Scanned {
-    pub rows: Arc<Rows>,
+/// What one scan found in its directory.
+pub(super) struct DirectoryScan {
+    pub rows: Arc<ScanRows>,
     /// Which of the rows' items are this scan's. The scans of a subtree that
     /// one thread read share their rows, so that a directory costs no
     /// allocation of its own. An item is named by its place in the rows.
-    pub items: std::ops::Range<usize>,
+    pub items: Range<usize>,
     pub errors: Vec<Option<io::Error>>,
     /// Set when the directory could not be opened or listed. It then holds no
     /// items.
@@ -298,23 +298,12 @@ pub(super) struct Scanned {
     pub next: Option<usize>,
 }
 
-impl Default for Scanned {
-    fn default() -> Self {
-        Self {
-            rows: Arc::default(),
-            items: 0..0,
-            errors: Vec::new(),
-            unreadable: None,
-            next: None,
-        }
-    }
-}
-
-// A scan while it is being made.
+// The rows of a `ScanBatch` while its scans are being made, and how the
+// last of them ended.
 #[derive(Default)]
 struct Reading {
     text: String,
-    items: Vec<Item>,
+    items: Vec<ScanItem>,
     bytes: u64,
     count: usize,
     errors: Vec<Option<io::Error>>,
@@ -323,7 +312,7 @@ struct Reading {
 }
 
 impl Reading {
-    fn span(&mut self, text: &str) -> io::Result<Span> {
+    fn push_text(&mut self, text: &str) -> io::Result<TextSpan> {
         let start = self.text.len();
         self.text.push_str(text);
         self.span_since(start)
@@ -331,14 +320,14 @@ impl Reading {
 
     // The span of what was appended to the text since `start`. If the text
     // would pass 4 GiB, it is cut back to `start` and this is an error.
-    fn span_since(&mut self, start: usize) -> io::Result<Span> {
+    fn span_since(&mut self, start: usize) -> io::Result<TextSpan> {
         let (Ok(from), Ok(to)) = (u32::try_from(start), u32::try_from(self.text.len())) else {
             self.text.truncate(start);
             return Err(io::Error::other(
                 "the directory's names are larger than 4 GiB",
             ));
         };
-        Ok(Span {
+        Ok(TextSpan {
             start: from,
             len: to - from,
         })
@@ -346,9 +335,9 @@ impl Reading {
 
     // Records a symlink. `read` appends its target to the text, and returns
     // `false` if the target is not UTF-8.
-    fn symlink(
+    fn push_symlink(
         &mut self,
-        name: Span,
+        name: TextSpan,
         read: impl FnOnce(&mut String) -> io::Result<bool>,
         mtime: Option<Timestamp>,
         directory: Option<bool>,
@@ -358,7 +347,7 @@ impl Reading {
             Ok(true) => {}
             Ok(false) => {
                 self.text.truncate(start);
-                self.items.push(Item::Skipped {
+                self.items.push(ScanItem::Skipped {
                     name,
                     reason: SkipReason::NonUtf8,
                 });
@@ -366,7 +355,7 @@ impl Reading {
             }
             Err(error) => {
                 self.text.truncate(start);
-                self.failed(Some(name), "target", error);
+                self.push_failure(Some(name), "target", error);
                 return Ok(());
             }
         }
@@ -374,7 +363,7 @@ impl Reading {
         let (name_len, target_len) = (name.len as usize, target.len as usize);
         self.bytes += estimate(EntryKind::Symlink, "", "") + (name_len + target_len) as u64;
         self.count += 1;
-        self.items.push(Item::Symlink {
+        self.items.push(ScanItem::Symlink {
             name,
             target,
             mtime,
@@ -384,15 +373,15 @@ impl Reading {
     }
 
     // Counts a row that is about to be pushed.
-    fn row(&mut self, kind: EntryKind, name: &str, target: &str) {
+    fn count_row(&mut self, kind: EntryKind, name: &str, target: &str) {
         self.bytes += estimate(kind, name, target);
         self.count += 1;
     }
 
-    fn failed(&mut self, name: Option<Span>, what: &'static str, error: io::Error) {
+    fn push_failure(&mut self, name: Option<TextSpan>, what: &'static str, error: io::Error) {
         let slot = u32::try_from(self.errors.len()).expect("fewer errors than entries");
         self.errors.push(Some(error));
-        self.items.push(Item::Failed {
+        self.items.push(ScanItem::Failed {
             name,
             what,
             error: slot,
@@ -405,14 +394,14 @@ impl Reading {
 struct Offered<'l> {
     name: &'l str,
     kind: EntryKind,
-    listed_kind: Kind,
+    listed_kind: ListedKind,
     stat: Option<reader::Stat>,
 }
 
-/// What one scan added to a [`Finding`] that takes several.
+/// What one scan added to a [`ScanBatch`] that takes several.
 pub(super) struct AddedScan {
     /// The scan's items, by their places in the rows.
-    pub items: std::ops::Range<usize>,
+    pub items: Range<usize>,
     pub bytes: u64,
     pub count: usize,
     /// Whether the scan read its directory to the end and found nothing but
@@ -420,19 +409,18 @@ pub(super) struct AddedScan {
     pub plain: bool,
 }
 
-/// How the last scan of a [`Finding`] that took several ended: what
-/// [`Scanned::errors`], [`Scanned::unreadable`] and [`Scanned::next`] hold for
-/// that scan.
+/// How the last scan of a [`ScanBatch`] ended. The fields are those of
+/// [`DirectoryScan`].
 pub(super) struct LastScan {
     pub errors: Vec<Option<io::Error>>,
     pub unreadable: Option<io::Error>,
     pub next: Option<usize>,
 }
 
-impl Finding {
-    /// An empty finding in buffers that `spares` kept, if it has any, and
-    /// whose rows give their buffers back to it.
-    pub fn from_spares(spares: &Arc<Spares>) -> Self {
+impl ScanBatch {
+    /// An empty batch. It fills buffers that `spares` kept, if `spares` has
+    /// any, and its rows give their buffers back to `spares`.
+    pub fn in_spare_buffers(spares: &Arc<SpareRowBuffers>) -> Self {
         let kept = spares
             .0
             .lock()
@@ -440,7 +428,7 @@ impl Finding {
             .pop();
         let (text, items) = kept.unwrap_or_default();
         Self {
-            scanned: Reading {
+            reading: Reading {
                 text,
                 items,
                 ..Reading::default()
@@ -451,27 +439,27 @@ impl Finding {
     }
 
     /// The items found so far.
-    pub fn items(&self) -> &[Item] {
-        &self.scanned.items
+    pub fn items(&self) -> &[ScanItem] {
+        &self.reading.items
     }
 
     /// The text that the spans of the items found so far name.
     pub fn text(&self) -> &str {
-        &self.scanned.text
+        &self.reading.text
     }
 
-    /// Whether another scan fits in this block.
-    pub fn has_room(&self) -> bool {
-        let Reading { text, items, .. } = &self.scanned;
+    /// Whether another scan fits in the block that this batch fills.
+    pub fn has_room_for_a_scan(&self) -> bool {
+        let Reading { text, items, .. } = &self.reading;
         items.is_empty()
-            || (items.len() + WINDOW_ENTRIES <= Spares::BLOCK_ITEMS
-                && text.len() + Spares::SCAN_TEXT <= Spares::BLOCK_TEXT)
+            || (items.len() + WINDOW_ENTRIES <= SpareRowBuffers::BLOCK_ITEMS
+                && text.len() + SpareRowBuffers::SCAN_TEXT <= SpareRowBuffers::BLOCK_TEXT)
     }
 
-    /// Ends a finding that took several scans. Returns their rows, and how
-    /// the last scan ended. Only the last can have failed: the caller stops
-    /// at a scan that is not plain.
-    pub fn into_rows(self) -> (Arc<Rows>, LastScan) {
+    /// Ends the batch. Returns the rows of its scans, and how the last scan
+    /// ended. Only the last can have failed, because the caller adds no scan
+    /// after one that is not plain.
+    pub fn into_rows(self) -> (Arc<ScanRows>, LastScan) {
         let Reading {
             text,
             items,
@@ -479,8 +467,8 @@ impl Finding {
             unreadable,
             next,
             ..
-        } = self.scanned;
-        let rows = Rows {
+        } = self.reading;
+        let rows = ScanRows {
             text,
             items,
             spares: self.spares,
@@ -493,7 +481,8 @@ impl Finding {
         (Arc::new(rows), last)
     }
 
-    fn finish(self) -> Found {
+    // Ends a batch of one scan.
+    fn into_output(self) -> ScanOutput {
         let Reading {
             text,
             items,
@@ -501,11 +490,11 @@ impl Finding {
             unreadable,
             next,
             ..
-        } = self.scanned;
-        Found {
-            scanned: Scanned {
+        } = self.reading;
+        ScanOutput {
+            scan: DirectoryScan {
                 items: 0..items.len(),
-                rows: Arc::new(Rows {
+                rows: Arc::new(ScanRows {
                     text,
                     items,
                     spares: self.spares,
@@ -514,23 +503,23 @@ impl Finding {
                 unreadable,
                 next,
             },
-            directories: self.directories,
-            rest: self.rest,
+            subdirectories: self.subdirectories,
+            later_windows: self.later_windows,
         }
     }
 }
 
 /// How many open directories the waiting jobs hold, and how many they may.
-pub(super) struct Held {
+pub(super) struct HeldDirectories {
     count: AtomicUsize,
     limit: AtomicUsize,
 }
 
-impl Held {
+impl HeldDirectories {
     pub fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
-            limit: AtomicUsize::new(MAX_HELD),
+            limit: AtomicUsize::new(MAX_HELD_DIRECTORIES),
         }
     }
 
@@ -561,9 +550,28 @@ pub(super) struct Scanner<'a> {
     pub progress: Option<&'a dyn Progress>,
     pub on_error: OnError,
     pub metadata: Metadata,
-    pub held: Held,
-    // By `SkipReason`, in the order of `Skips`' fields.
-    skips: [AtomicU32; 4],
+    pub held: HeldDirectories,
+    skips: SkipCounts,
+}
+
+// What the scans skipped so far, counted by `SkipReason`.
+#[derive(Default)]
+struct SkipCounts {
+    special: AtomicU32,
+    non_utf8: AtomicU32,
+    unreadable: AtomicU32,
+    failed: AtomicU32,
+}
+
+impl SkipCounts {
+    fn of(&self, reason: SkipReason) -> &AtomicU32 {
+        match reason {
+            SkipReason::Special => &self.special,
+            SkipReason::NonUtf8 => &self.non_utf8,
+            SkipReason::Unreadable => &self.unreadable,
+            SkipReason::Failed => &self.failed,
+        }
+    }
 }
 
 impl<'a> Scanner<'a> {
@@ -574,19 +582,19 @@ impl<'a> Scanner<'a> {
             progress: options.progress,
             on_error: options.on_error,
             metadata: options.metadata,
-            held: Held::new(),
-            skips: Default::default(),
+            held: HeldDirectories::new(),
+            skips: SkipCounts::default(),
         }
     }
 
     /// What the scans skipped so far.
     pub fn skips(&self) -> Skips {
-        let count = |reason: usize| self.skips[reason].load(Ordering::Relaxed);
+        let count = |reason| self.skips.of(reason).load(Ordering::Relaxed);
         Skips {
-            special: count(0),
-            non_utf8: count(1),
-            unreadable: count(2),
-            failed: count(3),
+            special: count(SkipReason::Special),
+            non_utf8: count(SkipReason::NonUtf8),
+            unreadable: count(SkipReason::Unreadable),
+            failed: count(SkipReason::Failed),
         }
     }
 
@@ -598,95 +606,90 @@ impl<'a> Scanner<'a> {
     /// returns `true`, or returns `false` if there was nothing to close.
     pub fn scan(
         &self,
-        job: Job,
+        job: ScanJob,
         path: &str,
-        scratch: &mut Scratch,
+        scratch: &mut ReaderScratch,
         release: &mut dyn FnMut() -> bool,
-    ) -> Found {
-        let mut found = Finding::default();
-        self.scan_into(job, path, scratch, release, &mut found);
-        found.finish()
+    ) -> ScanOutput {
+        let mut batch = ScanBatch::default();
+        self.scan_into(job, path, scratch, release, &mut batch);
+        batch.into_output()
     }
 
-    /// Makes the scan of `job` and adds what it finds to `found`, which may
+    /// Makes the scan of `job` and adds what it finds to `batch`, which may
     /// hold other scans already. The jobs of the subdirectories are added to
-    /// [`Finding::directories`].
+    /// [`ScanBatch::subdirectories`], and those of the directory's later
+    /// listing windows to [`ScanBatch::later_windows`].
     pub fn scan_into(
         &self,
-        job: Job,
+        job: ScanJob,
         path: &str,
-        scratch: &mut Scratch,
+        scratch: &mut ReaderScratch,
         release: &mut dyn FnMut() -> bool,
-        found: &mut Finding,
+        batch: &mut ScanBatch,
     ) -> AddedScan {
         let (items, bytes, count) = (
-            found.scanned.items.len(),
-            found.scanned.bytes,
-            found.scanned.count,
+            batch.reading.items.len(),
+            batch.reading.bytes,
+            batch.reading.count,
         );
-        let unreadable = found.scanned.unreadable.is_some();
-        if job.start() == 0
+        let unreadable = batch.reading.unreadable.is_some();
+        if job.window_start() == 0
             && let Some(progress) = self.progress
         {
             progress.entered(path);
         }
-        self.fill(job, path, scratch, release, found);
-        let scanned = &found.scanned;
-        let added = items..scanned.items.len();
-        let clean = scanned.count - count == added.len();
-        if !clean || self.progress.is_some() || (!unreadable && scanned.unreadable.is_some()) {
-            self.report(path, scanned, added.clone(), !unreadable);
+        self.read_window(job, path, scratch, release, batch);
+        let reading = &batch.reading;
+        let added = items..reading.items.len();
+        let only_rows = reading.count - count == added.len();
+        if !only_rows || self.progress.is_some() || (!unreadable && reading.unreadable.is_some()) {
+            self.report(path, reading, added.clone(), !unreadable);
         }
         AddedScan {
-            plain: found.rest.is_empty()
-                && scanned.unreadable.is_none()
-                && scanned.next.is_none()
-                && scanned.count - count == added.len(),
+            plain: only_rows
+                && batch.later_windows.is_empty()
+                && reading.unreadable.is_none()
+                && reading.next.is_none(),
             items: added,
-            bytes: scanned.bytes - bytes,
-            count: scanned.count - count,
+            bytes: reading.bytes - bytes,
+            count: reading.count - count,
         }
     }
 
-    // Counts what a scan skipped, and tells the progress receiver of what it
-    // found. `fresh` is `false` if the scan found `unreadable` set already.
-    fn report(&self, path: &str, scanned: &Reading, items: std::ops::Range<usize>, fresh: bool) {
+    // Counts what a scan skipped, and tells the progress receiver what it
+    // found. `fresh` is `false` if `unreadable` was set before the scan.
+    fn report(&self, path: &str, reading: &Reading, items: Range<usize>, fresh: bool) {
         // The root is never skipped: an empty walk would look like a success.
         if fresh
-            && scanned.unreadable.is_some()
+            && reading.unreadable.is_some()
             && self.on_error == OnError::Skip
             && !path.is_empty()
         {
             self.skip(path, SkipReason::Unreadable);
         }
-        for item in &scanned.items[items] {
+        for item in &reading.items[items] {
             match *item {
-                Item::Skipped { name, reason } => {
-                    self.skip(&joined(path, text_of(&scanned.text, name)), reason);
+                ScanItem::Skipped { name, reason } => {
+                    self.skip(&child_path(path, text_of(&reading.text, name)), reason);
                 }
-                Item::Failed { name, .. } if self.on_error == OnError::Skip => match name {
+                ScanItem::Failed { name, .. } if self.on_error == OnError::Skip => match name {
                     Some(name) => self.skip(
-                        &joined(path, text_of(&scanned.text, name)),
+                        &child_path(path, text_of(&reading.text, name)),
                         SkipReason::Failed,
                     ),
                     None => self.skip(path, SkipReason::Failed),
                 },
-                Item::Failed { .. } => {}
-                Item::File { size, .. } => self.recorded(EntryKind::File, size),
-                Item::Symlink { .. } => self.recorded(EntryKind::Symlink, 0),
-                Item::Directory { .. } => self.recorded(EntryKind::Directory, 0),
+                ScanItem::Failed { .. } => {}
+                ScanItem::File { size, .. } => self.recorded(EntryKind::File, size),
+                ScanItem::Symlink { .. } => self.recorded(EntryKind::Symlink, 0),
+                ScanItem::Directory { .. } => self.recorded(EntryKind::Directory, 0),
             }
         }
     }
 
     fn skip(&self, path: &str, reason: SkipReason) {
-        let slot = match reason {
-            SkipReason::Special => 0,
-            SkipReason::NonUtf8 => 1,
-            SkipReason::Unreadable => 2,
-            SkipReason::Failed => 3,
-        };
-        self.skips[slot].fetch_add(1, Ordering::Relaxed);
+        self.skips.of(reason).fetch_add(1, Ordering::Relaxed);
         if let Some(progress) = self.progress {
             progress.skipped(path, reason);
         }
@@ -698,66 +701,69 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn fill(
+    // Reads the listing window of `job` into `batch`. For a first window it
+    // opens and lists the directory first.
+    fn read_window(
         &self,
-        job: Job,
+        job: ScanJob,
         path: &str,
-        scratch: &mut Scratch,
+        scratch: &mut ReaderScratch,
         release: &mut dyn FnMut() -> bool,
-        found: &mut Finding,
+        batch: &mut ScanBatch,
     ) {
-        let (opened, refused) = match job.work {
-            Work::Rest { listed, start } => {
+        let ahead = match job {
+            ScanJob::LaterWindow { listed, start } => {
                 let entries = listed.listing.entries.len() - start;
-                found.scanned.items.reserve(entries.min(WINDOW_ENTRIES));
-                self.entries(&listed.within(), start, found);
+                batch.reading.items.reserve(entries.min(WINDOW_ENTRIES));
+                self.read_entries(&listed.within(), start, batch);
                 return;
             }
-            Work::Directory { opened, refused } => (opened, refused),
+            ScanJob::FirstWindow(ahead) => ahead,
         };
-        if let Some(error) = refused {
-            found.scanned.unreadable = Some(error);
-            return;
-        }
-        let directory = match opened {
-            Some(directory) => {
+        let directory = match ahead {
+            OpenedAhead::Refused(error) => {
+                batch.reading.unreadable = Some(error);
+                return;
+            }
+            OpenedAhead::Open(directory) => {
                 if Directory::HOLDS_A_HANDLE {
                     self.held.let_go();
                 }
                 Ok(directory)
             }
-            None => self.open(path, release),
+            OpenedAhead::NotOpened => self.open_by_path(path, release),
         };
         let listing = directory.and_then(|mut directory| Ok((directory.list(scratch)?, directory)));
         let (mut listing, directory) = match listing {
             Ok(listed) => listed,
             Err(error) => {
-                found.scanned.unreadable = Some(error);
+                batch.reading.unreadable = Some(error);
                 return;
             }
         };
 
         for (error, name, what) in std::mem::take(&mut listing.failures) {
-            let name = name.and_then(|name| found.scanned.span(&name).ok());
-            found.scanned.failed(name, what, error);
+            let name = name.and_then(|name| batch.reading.push_text(&name).ok());
+            batch.reading.push_failure(name, what, error);
             if self.on_error == OnError::Fail {
                 return;
             }
         }
         // One allocation for the names and one for the items, where growing
-        // them entry by entry would take several. A link's target comes on top.
+        // them entry by entry would take several. The targets of links are
+        // not counted here.
         let entries = listing.entries.len();
-        found.scanned.items.reserve(entries.min(WINDOW_ENTRIES));
+        batch.reading.items.reserve(entries.min(WINDOW_ENTRIES));
         if window_end(&listing, 0) == entries {
             // One copy for all the names, where there was one for each.
             let names_at = listing.text().and_then(|text| {
-                let at = u32::try_from(found.scanned.text.len()).ok()?;
+                let at = u32::try_from(batch.reading.text.len()).ok()?;
                 at.checked_add(u32::try_from(text.len()).ok()?)?;
-                found.scanned.text.push_str(text);
+                batch.reading.text.push_str(text);
                 Some(at)
             });
             if names_at.is_none() {
-                found.scanned.text.reserve(listing.names().len());
+                batch.reading.text.reserve(listing.names().len());
             }
             let within = Within {
                 path,
@@ -765,12 +771,13 @@ impl<'a> Scanner<'a> {
                 listing: &listing,
                 names_at,
             };
-            self.entries(&within, 0, found);
+            self.read_entries(&within, 0, batch);
             // The listing's buffers serve the next directory.
-            scratch.spare = listing.into_spare();
+            scratch.spare = listing.into_buffers();
             return;
         }
-        // The scans of the rest need the path too, and outlive this call.
+        // The scans of the later windows need the path too, and they outlive
+        // this call.
         let listed = Arc::new(ListedDirectory {
             path: path.to_owned(),
             directory,
@@ -778,76 +785,76 @@ impl<'a> Scanner<'a> {
         });
         let mut start = window_end(&listed.listing, 0);
         while start < listed.listing.entries.len() {
-            found.rest.push(Job {
-                work: Work::Rest {
-                    listed: Arc::clone(&listed),
-                    start,
-                },
+            batch.later_windows.push(ScanJob::LaterWindow {
+                listed: Arc::clone(&listed),
+                start,
             });
             start = window_end(&listed.listing, start);
         }
-        self.entries(&listed.within(), 0, found);
+        self.read_entries(&listed.within(), 0, batch);
     }
 
-    // Reads the entries of `listed` from `start` to the end of that listing
-    // window.
-    fn entries(&self, listed: &Within<'_>, start: usize, found: &mut Finding) {
-        let end = window_end(listed.listing, start);
-        if end < listed.listing.entries.len() {
-            found.scanned.next = Some(end);
+    // Reads the entries of the listing window that starts at `start`.
+    fn read_entries(&self, within: &Within<'_>, start: usize, batch: &mut ScanBatch) {
+        let end = window_end(within.listing, start);
+        if end < within.listing.entries.len() {
+            batch.reading.next = Some(end);
         }
-        // With no filter and a validated, copied name block, regular files
-        // need only their metadata. Decide this once for the scan, rather
-        // than construct an Offered value and copy its optional Stat per row.
-        let files_at = listed.names_at.filter(|_| self.filter.is_none());
+        // Without a filter, and with the names in the rows as text already,
+        // a regular file needs only its metadata read. That is decided once
+        // for the scan, so that such a file does not go through
+        // `offer_entry`.
+        let files_at = within.names_at.filter(|_| self.filter.is_none());
         for place in start..end {
-            let failed = found.scanned.errors.len();
-            let entry = &listed.listing.entries[place];
-            let result = if let Some(at) = files_at.filter(|_| entry.kind == Kind::File) {
-                self.file(listed, entry, at, &mut found.scanned);
+            let failed = batch.reading.errors.len();
+            let entry = &within.listing.entries[place];
+            let result = if let Some(at) = files_at.filter(|_| entry.kind == ListedKind::File) {
+                self.read_file(within, entry, at, &mut batch.reading);
                 Ok(())
             } else {
-                self.entry(listed, place, found)
+                self.read_entry(within, place, batch)
             };
             if let Err(error) = result {
-                found.scanned.failed(None, "listing", error);
+                batch.reading.push_failure(None, "listing", error);
             }
             // Under `Fail` the walk stops at the first failure, so nothing
             // after it is read.
-            if self.on_error == OnError::Fail && found.scanned.errors.len() > failed {
+            if self.on_error == OnError::Fail && batch.reading.errors.len() > failed {
                 break;
             }
         }
     }
 
+    // Reads the metadata of a regular file whose name is in the rows at `at`
+    // plus its place in the listing's names.
     #[inline]
-    fn file(&self, within: &Within<'_>, listed: &Listed, at: u32, scanned: &mut Reading) {
+    fn read_file(&self, within: &Within<'_>, listed: &ListedEntry, at: u32, reading: &mut Reading) {
         let (offset, len) = listed.span();
-        let name = Span {
+        let name = TextSpan {
             start: at + offset,
             len,
         };
         let stat = match self.metadata {
             Metadata::Full => within.directory.stat(listed, within.listing),
-            Metadata::Kinds => Ok(reader::Stat::unread(Kind::File)),
+            Metadata::Kinds => Ok(reader::Stat::unread(ListedKind::File)),
         };
         match stat {
             Ok(stat) => {
-                scanned.items.push(Item::File {
+                reading.items.push(ScanItem::File {
                     name,
                     size: stat.size,
                     mtime: stat.mtime,
                     mode: stat.mode,
                 });
-                scanned.bytes += estimate(EntryKind::File, "", "") + u64::from(len);
-                scanned.count += 1;
+                reading.bytes += estimate(EntryKind::File, "", "") + u64::from(len);
+                reading.count += 1;
             }
-            Err(error) => scanned.failed(Some(name), "metadata", error),
+            Err(error) => reading.push_failure(Some(name), "metadata", error),
         }
     }
 
     // Opens a directory by its path, for a job that holds none.
-    fn open(&self, path: &str, release: &mut dyn FnMut() -> bool) -> io::Result<Directory> {
+    fn open_by_path(&self, path: &str, release: &mut dyn FnMut() -> bool) -> io::Result<Directory> {
         let path = self.root.join(path);
         loop {
             match Directory::open_root(&path) {
@@ -865,11 +872,11 @@ impl<'a> Scanner<'a> {
     // Finds out what `listed` is and asks the filter about it. Returns its
     // name, its kind, and its metadata if that had to be read already. Returns
     // `None` if the entry is dealt with: skipped, failed or refused.
-    fn offered<'l>(
+    fn offer_entry<'l>(
         &self,
         within: &Within<'l>,
-        listed: &Listed,
-        scanned: &mut Reading,
+        listed: &ListedEntry,
+        reading: &mut Reading,
     ) -> io::Result<Option<Offered<'l>>> {
         let Within {
             path: parent,
@@ -879,18 +886,18 @@ impl<'a> Scanner<'a> {
         } = *within;
         let raw = listed.name(listing.names());
         let name = match listing.name_text(listed) {
-            Some(name) if listed.kind != Kind::NonUtf8 => name,
+            Some(name) if listed.kind != ListedKind::NonUtf8 => name,
             Some(lossy) => {
-                let name = scanned.span(lossy)?;
-                scanned.items.push(Item::Skipped {
+                let name = reading.push_text(lossy)?;
+                reading.items.push(ScanItem::Skipped {
                     name,
                     reason: SkipReason::NonUtf8,
                 });
                 return Ok(None);
             }
             None => {
-                let name = scanned.span(&String::from_utf8_lossy(raw))?;
-                scanned.items.push(Item::Skipped {
+                let name = reading.push_text(&String::from_utf8_lossy(raw))?;
+                reading.items.push(ScanItem::Skipped {
                     name,
                     reason: SkipReason::NonUtf8,
                 });
@@ -902,26 +909,26 @@ impl<'a> Scanner<'a> {
         // filter is asked.
         let mut stat = None;
         let mut listed_kind = listed.kind;
-        if listed_kind == Kind::Unknown {
+        if listed_kind == ListedKind::Unknown {
             match directory.stat(listed, listing) {
-                Ok(found) => {
-                    listed_kind = found.kind;
-                    stat = Some(found);
+                Ok(read) => {
+                    listed_kind = read.kind;
+                    stat = Some(read);
                 }
                 Err(error) => {
-                    let name = scanned.span(name)?;
-                    scanned.failed(Some(name), "kind", error);
+                    let name = reading.push_text(name)?;
+                    reading.push_failure(Some(name), "kind", error);
                     return Ok(None);
                 }
             }
         }
         let kind = match listed_kind {
-            Kind::Symlink { .. } => EntryKind::Symlink,
-            Kind::Directory => EntryKind::Directory,
-            Kind::File => EntryKind::File,
-            Kind::Special | Kind::Unknown | Kind::NonUtf8 => {
-                let name = scanned.span(name)?;
-                scanned.items.push(Item::Skipped {
+            ListedKind::Symlink { .. } => EntryKind::Symlink,
+            ListedKind::Directory => EntryKind::Directory,
+            ListedKind::File => EntryKind::File,
+            ListedKind::Special | ListedKind::Unknown | ListedKind::NonUtf8 => {
+                let name = reading.push_text(name)?;
+                reading.items.push(ScanItem::Skipped {
                     name,
                     reason: SkipReason::Special,
                 });
@@ -950,76 +957,84 @@ impl<'a> Scanner<'a> {
         }))
     }
 
+    // Opens the subdirectory `listed` for its job, unless too many are held.
     // A directory is opened before its metadata is read, because an open
-    // directory can report its own. Its job then takes it along. Returns the
-    // directory if it was opened, or why it cannot be.
+    // directory can report its own.
     fn open_ahead(
         &self,
         directory: &Directory,
-        listed: &Listed,
-        listing: &reader::Listing,
-    ) -> (Option<Directory>, Option<io::Error>) {
+        listed: &ListedEntry,
+        listing: &DirectoryListing,
+    ) -> OpenedAhead {
         if Directory::HOLDS_A_HANDLE && !self.held.try_hold() {
-            return (None, None);
+            return OpenedAhead::NotOpened;
         }
         match directory.open_child(listed, listing) {
-            Ok(child) => (Some(child), None),
+            Ok(child) => OpenedAhead::Open(child),
             Err(error) => {
                 if Directory::HOLDS_A_HANDLE {
                     self.held.let_go();
                 }
                 if Directory::out_of_handles(&error) {
                     self.held.ran_out();
-                    (None, None)
+                    OpenedAhead::NotOpened
                 } else {
-                    (None, Some(error))
+                    OpenedAhead::Refused(error)
                 }
             }
         }
     }
 
-    // Reads one entry into `scanned`. The error it returns is one that leaves
-    // the scan unable to say which entry failed.
-    fn entry(&self, within: &Within<'_>, place: usize, found: &mut Finding) -> io::Result<()> {
+    // Reads the entry at `place` of the listing into `batch`. The error it
+    // returns is one that leaves the scan unable to say which entry failed.
+    fn read_entry(
+        &self,
+        within: &Within<'_>,
+        place: usize,
+        batch: &mut ScanBatch,
+    ) -> io::Result<()> {
         let Within {
             directory, listing, ..
         } = *within;
-        let listed: &Listed = &listing.entries[place];
-        let scanned = &mut found.scanned;
-        let jobs = &mut found.directories;
+        let listed: &ListedEntry = &listing.entries[place];
+        let reading = &mut batch.reading;
+        let jobs = &mut batch.subdirectories;
         let Some(Offered {
             name,
             kind,
             listed_kind,
             stat,
-        }) = self.offered(within, listed, scanned)?
+        }) = self.offer_entry(within, listed, reading)?
         else {
             return Ok(());
         };
         let name_span = match within.names_at {
             Some(at) => {
                 let (start, len) = listed.span();
-                Span {
+                TextSpan {
                     start: at + start,
                     len,
                 }
             }
-            None => scanned.span(name)?,
+            None => reading.push_text(name)?,
         };
 
-        let (opened, refused) = if kind == EntryKind::Directory {
+        let ahead = if kind == EntryKind::Directory {
             self.open_ahead(directory, listed, listing)
         } else {
-            (None, None)
+            OpenedAhead::NotOpened
         };
-        let stat = match (stat, &opened) {
+        let stat = match (stat, &ahead) {
             (Some(stat), _) => Ok(stat),
             (None, _) if self.metadata == Metadata::Kinds => Ok(reader::Stat::unread(listed_kind)),
-            (None, Some(child)) if Directory::STATS_ITSELF => child.stat_self(),
-            // Not opened ahead, because too many are held: still from the
-            // directory itself, since where the listing's copy is old, which
-            // copy a directory got would depend on the threads.
-            (None, None) if Directory::STATS_ITSELF && kind == EntryKind::Directory => {
+            (None, OpenedAhead::Open(child)) if Directory::STATS_ITSELF => child.stat_self(),
+            // A directory that was not opened ahead still has its metadata
+            // read from the directory itself. The listing's copy can be old,
+            // and which copy a directory got would otherwise depend on how
+            // many directories the threads held.
+            (None, OpenedAhead::NotOpened | OpenedAhead::Refused(_))
+                if Directory::STATS_ITSELF && kind == EntryKind::Directory =>
+            {
                 directory.stat_name(name)
             }
             _ => directory.stat(listed, listing),
@@ -1027,31 +1042,29 @@ impl<'a> Scanner<'a> {
         let stat = match stat {
             Ok(stat) => stat,
             Err(error) => {
-                if opened.is_some() && Directory::HOLDS_A_HANDLE {
+                if matches!(ahead, OpenedAhead::Open(_)) && Directory::HOLDS_A_HANDLE {
                     self.held.let_go();
                 }
-                scanned.failed(Some(name_span), "metadata", error);
+                reading.push_failure(Some(name_span), "metadata", error);
                 return Ok(());
             }
         };
 
         match listed_kind {
-            Kind::Symlink {
+            ListedKind::Symlink {
                 directory: is_directory,
             } => {
-                scanned.symlink(
+                reading.push_symlink(
                     name_span,
                     |into| directory.read_link(listed, listing, into),
                     stat.mtime,
                     is_directory,
                 )?;
             }
-            Kind::Directory => {
-                jobs.push(Job {
-                    work: Work::Directory { opened, refused },
-                });
-                scanned.row(EntryKind::Directory, name, "");
-                scanned.items.push(Item::Directory {
+            ListedKind::Directory => {
+                jobs.push(ScanJob::FirstWindow(ahead));
+                reading.count_row(EntryKind::Directory, name, "");
+                reading.items.push(ScanItem::Directory {
                     name: name_span,
                     place,
                     mtime: stat.mtime,
@@ -1059,8 +1072,8 @@ impl<'a> Scanner<'a> {
                 });
             }
             _ => {
-                scanned.row(EntryKind::File, name, "");
-                scanned.items.push(Item::File {
+                reading.count_row(EntryKind::File, name, "");
+                reading.items.push(ScanItem::File {
                     name: name_span,
                     size: stat.size,
                     mtime: stat.mtime,
@@ -1073,7 +1086,7 @@ impl<'a> Scanner<'a> {
 }
 
 /// `name` inside `directory`, a path relative to the root.
-pub(super) fn joined(directory: &str, name: &str) -> String {
+pub(super) fn child_path(directory: &str, name: &str) -> String {
     if directory.is_empty() {
         return name.to_owned();
     }
@@ -1088,7 +1101,7 @@ mod tests {
 
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-    use super::{Job, Scanner, Scratch, WalkOptions};
+    use super::{ReaderScratch, ScanJob, Scanner, WalkOptions};
 
     #[test]
     fn a_scan_with_no_descriptor_left_asks_for_a_release_and_goes_on() {
@@ -1109,19 +1122,24 @@ mod tests {
 
         let scanner = Scanner::new(&root, &WalkOptions::default());
         let mut asked = 0;
-        let found = scanner.scan(Job::root(), "", &mut Scratch::default(), &mut || {
-            asked += 1;
-            taken.pop().is_some()
-        });
+        let output = scanner.scan(
+            ScanJob::root(),
+            "",
+            &mut ReaderScratch::default(),
+            &mut || {
+                asked += 1;
+                taken.pop().is_some()
+            },
+        );
         drop(taken);
         setrlimit(Resource::Nofile, limit).unwrap();
         fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(asked, 1);
-        assert!(found.scanned.unreadable.is_none());
-        assert_eq!(found.scanned.rows.items.len(), 2);
+        assert!(output.scan.unreadable.is_none());
+        assert_eq!(output.scan.rows.items.len(), 2);
         // The one descriptor that was released went to the directory itself,
         // so its subdirectory waits for a scan that opens it by its path.
-        assert_eq!(found.directories.len(), 1);
+        assert_eq!(output.subdirectories.len(), 1);
     }
 }
