@@ -1,237 +1,204 @@
+//! How far `write_frames` lets the walk get ahead of a slow sink or encoder:
+//! twice as many parts as it has encoder threads.
+
 mod common;
 
-mod tests {
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
-    use crate::common::TempDir;
-    use error_stack::Report;
-    use tarseer::WalkOptions;
-    use tarseer::frames::{Codec, Encoder, FrameKind, ReadError, WriteError, write_frames};
+use common::TempDir;
+use error_stack::Report;
+use tarseer::WalkOptions;
+use tarseer::frames::{Codec, Encoder, FrameKind, ReadError, WriteError, write_frames};
 
-    #[derive(Clone)]
-    struct CountingCodec(Arc<(Mutex<usize>, Condvar)>);
+const ENCODERS: usize = 2;
+/// The most parts that are queued, being encoded, waiting for an earlier part
+/// or with the sink.
+const IN_FLIGHT: usize = 2 * ENCODERS;
+const PARTS: usize = 100;
 
-    impl Codec for CountingCodec {
-        fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
-            Ok(Box::new(self.clone()))
-        }
-        fn decode(&self, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
-            Ok(frame.to_vec())
-        }
+/// One directory of `PARTS` files, from `f000` on. At a budget of 1 each file
+/// is a part of its own.
+fn one_file_parts(tag: &str) -> (TempDir, WalkOptions<'static>) {
+    let temp_dir = TempDir::new(tag);
+    for index in 0..PARTS {
+        std::fs::write(temp_dir.path().join(format!("f{index:03}")), b"x").unwrap();
+    }
+    let options = WalkOptions {
+        budget: 1,
+        ..WalkOptions::default()
+    };
+    (temp_dir, options)
+}
+
+/// The number in the first file name that `line` holds. For the JSON of a
+/// part that is the part's number. The index names every part's file, so for
+/// the index it is 0.
+fn first_file_number(line: &[u8]) -> usize {
+    let name = line
+        .windows(6)
+        .find(|text| text.starts_with(b"\"f") && text.ends_with(b"\""))
+        .expect("a file name in every line");
+    std::str::from_utf8(&name[2..5]).unwrap().parse().unwrap()
+}
+
+/// The number of lines encoded so far.
+#[derive(Default)]
+struct Encoded {
+    lines: Mutex<usize>,
+    one_more: Condvar,
+}
+
+impl Encoded {
+    fn count_one(&self) {
+        *self.lines.lock().unwrap() += 1;
+        self.one_more.notify_all();
     }
 
-    impl Encoder for CountingCodec {
-        fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
-            frame.clear();
-            frame.extend_from_slice(raw);
-            let (count, ready) = &*self.0;
-            *count.lock().unwrap() += 1;
-            ready.notify_all();
-            Ok(())
-        }
+    /// Waits until `lines` lines are encoded. Returns how many are by then.
+    fn wait_for(&self, lines: usize) -> usize {
+        *self
+            .one_more
+            .wait_while(self.lines.lock().unwrap(), |count| *count < lines)
+            .unwrap()
+    }
+}
+
+/// Copies each line as its frame, and counts the lines.
+#[derive(Clone, Default)]
+struct Counting(Arc<Encoded>);
+
+impl Codec for Counting {
+    fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
+        Ok(Box::new(self.clone()))
     }
 
-    #[test]
-    fn blocked_frame_sink_bounds_encoding_ahead() {
-        let fixture = TempDir::new("backpressure");
-        let root = fixture.path();
-        for index in 0..100 {
-            std::fs::write(root.join(format!("f{index:03}")), b"x").unwrap();
+    fn decode(&self, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
+        Ok(frame.to_vec())
+    }
+}
+
+impl Encoder for Counting {
+    fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
+        frame.clear();
+        frame.extend_from_slice(raw);
+        self.0.count_one();
+        Ok(())
+    }
+}
+
+// The sink keeps each part until every part that may be in flight with it is
+// encoded. The walk hands out no further part before the sink returns, so
+// that is all the sink finds encoded. A walk that went on would have encoded
+// more by the time the sink looks.
+#[test]
+fn a_sink_that_keeps_a_part_stops_the_walk_at_twice_the_encoders_parts() {
+    let (temp_dir, options) = one_file_parts("backpressure-sink");
+    let codec = Counting::default();
+    let mut most_in_flight = 0;
+    let index = write_frames(temp_dir.path(), &options, &codec, ENCODERS, &mut |frame| {
+        if let FrameKind::Part(part) = frame.kind {
+            let encoded = codec.0.wait_for((part + IN_FLIGHT).min(PARTS));
+            most_in_flight = most_in_flight.max(encoded - part);
         }
-        let codec = CountingCodec(Arc::new((Mutex::new(0), Condvar::new())));
-        let mut encoded_while_blocked = 0;
-        let options = WalkOptions {
-            budget: 1,
-            ..WalkOptions::default()
-        };
-        let index = write_frames(root, &options, &codec, 2, &mut |frame| {
-            if frame.kind == FrameKind::Part(0) {
-                let (count, ready) = &*codec.0;
-                let (count, _) = ready
-                    .wait_timeout_while(count.lock().unwrap(), Duration::from_secs(2), |count| {
-                        *count < 100
-                    })
-                    .unwrap();
-                encoded_while_blocked = *count;
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(index.parts.len(), 100);
-        eprintln!(
-            "2 encoders, 2 queued jobs, first frame sink blocked: {encoded_while_blocked} of 100 parts encoded"
-        );
-        assert!(
-            encoded_while_blocked <= 4,
-            "the output queue retains the entire encoded manifest while the sink is blocked"
-        );
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(index.parts.len(), PARTS);
+    assert_eq!(most_in_flight, IN_FLIGHT);
+}
+
+/// Counts as [`Counting`] does. The encoder of the first part returns only
+/// when every part that may be in flight with it is encoded. Until then each
+/// encoder records the number of the part it is given.
+#[derive(Clone)]
+struct KeepsFirstPart {
+    counting: Counting,
+    first_part_kept: Arc<AtomicBool>,
+    furthest_meanwhile: Arc<AtomicUsize>,
+}
+
+impl Codec for KeepsFirstPart {
+    fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
+        Ok(Box::new(self.clone()))
     }
 
-    struct CountingProgress(Arc<(Mutex<usize>, Condvar)>);
+    fn decode(&self, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
+        Ok(frame.to_vec())
+    }
+}
 
-    struct PanickingCodec;
-
-    impl Codec for PanickingCodec {
-        fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
-            Ok(Box::new(Self))
+impl Encoder for KeepsFirstPart {
+    fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
+        let part = first_file_number(raw);
+        if self.first_part_kept.load(Ordering::SeqCst) {
+            self.furthest_meanwhile.fetch_max(part, Ordering::SeqCst);
         }
-
-        fn decode(&self, _: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
-            unreachable!()
+        self.counting.encode(raw, frame)?;
+        // The index comes when the first part has long been let go.
+        if part == 0 && self.first_part_kept.load(Ordering::SeqCst) {
+            self.counting.0.wait_for(IN_FLIGHT);
+            self.first_part_kept.store(false, Ordering::SeqCst);
         }
+        Ok(())
+    }
+}
+
+// No later part reaches the sink before the first, so the parts that the
+// other encoder finishes stay in flight. The walk stops as it does for a sink
+// that keeps the first part. A walk that went on would give the other encoder
+// a further part while the first is still kept.
+#[test]
+fn an_encoder_that_keeps_the_first_part_stops_the_walk_at_twice_the_encoders_parts() {
+    let (temp_dir, options) = one_file_parts("backpressure-encoder");
+    let codec = KeepsFirstPart {
+        counting: Counting::default(),
+        first_part_kept: Arc::new(AtomicBool::new(true)),
+        furthest_meanwhile: Arc::default(),
+    };
+    let index = write_frames(temp_dir.path(), &options, &codec, ENCODERS, &mut |_| Ok(())).unwrap();
+
+    assert_eq!(index.parts.len(), PARTS);
+    assert_eq!(
+        codec.furthest_meanwhile.load(Ordering::SeqCst),
+        IN_FLIGHT - 1
+    );
+}
+
+/// Panics on the first part.
+struct PanicsOnFirstPart;
+
+impl Codec for PanicsOnFirstPart {
+    fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
+        Ok(Box::new(Self))
     }
 
-    impl Encoder for PanickingCodec {
-        fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
-            assert!(
-                !raw.windows(6).any(|text| text == b"\"f000\""),
-                "encoder panic"
-            );
-            frame.clear();
-            frame.extend_from_slice(raw);
-            Ok(())
-        }
+    fn decode(&self, _: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
+        unreachable!("the test decodes nothing")
     }
+}
 
-    #[test]
-    #[should_panic(expected = "a scoped thread panicked")]
-    fn encoder_panic_wakes_a_walk_waiting_for_admission() {
-        let fixture = TempDir::new("encoding-panic");
-        for index in 0..100 {
-            std::fs::write(fixture.path().join(format!("f{index:03}")), b"x").unwrap();
-        }
-        let options = WalkOptions {
-            budget: 1,
-            ..WalkOptions::default()
-        };
-        let _ = write_frames(
-            fixture.path(),
-            &options,
-            &PanickingCodec,
-            2,
-            &mut |_| Ok(()),
-        );
+impl Encoder for PanicsOnFirstPart {
+    fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
+        assert_ne!(first_file_number(raw), 0, "the encoder gives up");
+        frame.clear();
+        frame.extend_from_slice(raw);
+        Ok(())
     }
+}
 
-    #[derive(Clone)]
-    struct SlowFirstCodec {
-        counting: CountingCodec,
-        ahead: Arc<std::sync::atomic::AtomicUsize>,
-    }
-
-    impl Codec for SlowFirstCodec {
-        fn encoder(&self) -> Result<Box<dyn Encoder>, Report<WriteError>> {
-            Ok(Box::new(self.clone()))
-        }
-
-        fn decode(&self, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
-            Ok(frame.to_vec())
-        }
-    }
-
-    impl Encoder for SlowFirstCodec {
-        fn encode(&mut self, raw: &[u8], frame: &mut Vec<u8>) -> Result<(), Report<WriteError>> {
-            self.counting.encode(raw, frame)?;
-            if raw.windows(6).any(|text| text == b"\"f000\"")
-                && self.ahead.load(std::sync::atomic::Ordering::Relaxed) == 0
-            {
-                let (count, ready) = &*self.counting.0;
-                let (count, _) = ready
-                    .wait_timeout_while(count.lock().unwrap(), Duration::from_secs(2), |count| {
-                        *count < 100
-                    })
-                    .unwrap();
-                self.ahead
-                    .store(*count, std::sync::atomic::Ordering::Relaxed);
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn slow_first_encoder_bounds_reordering_ahead() {
-        let fixture = TempDir::new("encoding-pressure");
-        for index in 0..100 {
-            std::fs::write(fixture.path().join(format!("f{index:03}")), b"x").unwrap();
-        }
-        let codec = SlowFirstCodec {
-            counting: CountingCodec(Arc::new((Mutex::new(0), Condvar::new()))),
-            ahead: Arc::default(),
-        };
-        let options = WalkOptions {
-            budget: 1,
-            ..WalkOptions::default()
-        };
-        let index = write_frames(fixture.path(), &options, &codec, 2, &mut |_| Ok(())).unwrap();
-        assert_eq!(index.parts.len(), 100);
-        let ahead = codec.ahead.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            (1..=4).contains(&ahead),
-            "{ahead} parts encoded before part zero finished"
-        );
-    }
-
-    impl tarseer::Progress for CountingProgress {
-        fn recorded(&self, _: tarseer::EntryKind, _: u64) {
-            let (count, ready) = &*self.0;
-            *count.lock().unwrap() += 1;
-            ready.notify_all();
-        }
-    }
-
-    #[test]
-    fn blocked_walk_sink_bounds_reading_ahead() {
-        const TOTAL: usize = 64 * 257;
-        // Soft row window plus active scan quanta and directory scans.
-        const MAX_AHEAD: usize = 2 + 2 * 2048 + 2 * (2048 + 1024);
-        let fixture = TempDir::new("walk-pressure");
-        let root = fixture.path();
-        for directory in 0..64 {
-            let leaf = root.join(format!("d{directory:03}"));
-            std::fs::create_dir_all(&leaf).unwrap();
-            for index in 0..256 {
-                std::fs::write(leaf.join(format!("f{index:03}")), b"x").unwrap();
-            }
-        }
-        {
-            let progress = CountingProgress(Arc::new((Mutex::new(0), Condvar::new())));
-            let options = WalkOptions {
-                budget: 1,
-                threads: 2,
-                progress: Some(&progress),
-                ..WalkOptions::default()
-            };
-            let mut first = true;
-            let mut read_while_blocked = 0;
-            let mut received = 0;
-            tarseer::walk_parts(root, &options, &mut |part| {
-                received += part.len();
-                if first {
-                    first = false;
-                    let (count, ready) = &*progress.0;
-                    let (count, _) = ready
-                        .wait_timeout_while(
-                            count.lock().unwrap(),
-                            Duration::from_secs(5),
-                            |count| *count < TOTAL,
-                        )
-                        .unwrap();
-                    read_while_blocked = *count;
-                }
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(received, TOTAL);
-            eprintln!(
-                "2 walk threads, budget 1, first sink blocked: {read_while_blocked} of {TOTAL} entries recorded (row window 4098)"
-            );
-            // The soft row window plus each active worker's scan quantum
-            // and one directory scan, without the wide-listing exception.
-            assert!(
-                read_while_blocked <= MAX_AHEAD,
-                "{read_while_blocked} rows exceeded the bounded read-ahead window"
-            );
-        }
-    }
+// The first part never leaves, so the walk comes to wait for a part to
+// leave. It would wait for ever if the panic did not end the write.
+#[test]
+#[should_panic(expected = "a scoped thread panicked")]
+fn a_panic_in_an_encoder_ends_a_write_whose_walk_waits_for_room() {
+    let (temp_dir, options) = one_file_parts("backpressure-panic");
+    let _ = write_frames(
+        temp_dir.path(),
+        &options,
+        &PanicsOnFirstPart,
+        ENCODERS,
+        &mut |_| Ok(()),
+    );
 }

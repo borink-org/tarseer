@@ -1,5 +1,5 @@
-//! Threads that read directories ahead of the walk. They decide how long a
-//! walk takes, and nothing about what it returns.
+//! Threads that read directories ahead of the walk. A walk returns the same
+//! with any number of them.
 
 mod common;
 
@@ -65,9 +65,11 @@ fn the_parts_are_the_same_with_any_number_of_threads() {
     }
 }
 
+// Many subtrees that each fit a part, some of them empty: a thread reads
+// several of them before it hands them over.
 #[test]
-fn continuations_across_small_subtrees_preserve_the_parts() {
-    let fixture = TempDir::new("threads-continuations");
+fn the_parts_are_the_same_when_a_thread_reads_many_small_subtrees_at_once() {
+    let fixture = TempDir::new("threads-small-subtrees");
     for index in (0..160).rev() {
         let directory = fixture.path().join(format!("d{index:03}"));
         fs::create_dir_all(directory.join("empty")).unwrap();
