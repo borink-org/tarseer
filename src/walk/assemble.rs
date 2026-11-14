@@ -48,7 +48,7 @@ impl RowRange {
 pub(super) struct WholeSubtree {
     /// The scans of the subtree's directories in walk order, that of its own
     /// root first. The row of that root is not among their items: the scan of
-    /// its parent found it.
+    /// its parent found it. Each scan read its directory to the end.
     pub scans: Vec<DirectoryScan>,
     /// How many directories lie between the root of the walk and the entries
     /// of the subtree's root.
@@ -220,21 +220,13 @@ fn push_subtree(
     let first = subtree.scans.first().map_or(0, |scan| scan.items.start);
     let mut open = vec![(0, first, subtree.depth)];
     let mut unread = 1;
-    while let Some((index, next, depth)) = open.last_mut() {
-        let scan = &subtree.scans[*index];
+    while let Some(&mut (index, ref mut next, depth)) = open.last_mut() {
+        let scan = &subtree.scans[index];
         let Some(item) = scan.items.contains(next).then(|| &scan.rows.items[*next]) else {
-            // A later listing window of a large directory is a scan of its
-            // own.
-            if scan.next.is_some() {
-                (*index, *next) = (unread, subtree.scans[unread].items.start);
-                unread += 1;
-            } else {
-                open.pop();
-            }
+            open.pop();
             continue;
         };
         *next += 1;
-        let depth = *depth;
         if push_item(part, nodes, &scan.rows, item, depth)? {
             open.push((unread, subtree.scans[unread].items.start, depth + 1));
             unread += 1;
