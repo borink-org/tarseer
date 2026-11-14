@@ -201,7 +201,7 @@ fn an_empty_tree_has_an_index_and_no_parts() {
     let temp_dir = TempDir::new("manifest-empty");
     let (bytes, written) = write(temp_dir.path(), 4 << 20, 2);
     let file = ManifestFile::parse(&ZSTD, &bytes).unwrap();
-    assert!(file.index.parts.is_empty());
+    assert_eq!(file.index.parts, []);
     assert_eq!(file.index, written.index);
 }
 

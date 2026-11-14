@@ -175,7 +175,6 @@ impl TreePart {
 
     /// Returns the stem's components, outermost first. The stem is empty when
     /// the part starts at the walk root.
-    #[must_use]
     pub fn stem(&self) -> impl ExactSizeIterator<Item = &str> {
         self.stem.iter().map(|&index| self.text(index))
     }

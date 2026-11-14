@@ -526,7 +526,7 @@ impl Held {
 
     fn try_hold(&self) -> bool {
         self.count
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (count < self.limit.load(Ordering::Relaxed)).then_some(count + 1)
             })
             .is_ok()
