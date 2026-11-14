@@ -1108,7 +1108,12 @@ pub(super) fn child_path(directory: &str, name: &str) -> String {
     if directory.is_empty() {
         return name.to_owned();
     }
-    format!("{directory}/{name}")
+    // Sized first: `format!` would allocate once to start and again to grow.
+    let mut path = String::with_capacity(directory.len() + 1 + name.len());
+    path.push_str(directory);
+    path.push('/');
+    path.push_str(name);
+    path
 }
 
 // Lowers the descriptor limit of the whole test process, which no other unit
