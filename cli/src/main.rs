@@ -13,7 +13,7 @@ use tarseer::frames::DEFAULT_THREADS;
 use tarseer::zstd::Zstd;
 use tarseer::{DEFAULT_BUDGET, Metadata, Skips, WalkError, WalkOptions, WriteError, walk_parts};
 
-// mimalloc for the binary only; the library sets no allocator.
+// The command uses mimalloc. The library sets no allocator.
 #[global_allocator]
 static GLOBAL: cyo_mimalloc::MiMalloc = cyo_mimalloc::MiMalloc;
 

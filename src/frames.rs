@@ -174,8 +174,8 @@ struct Encoded {
 /// the frame of the index. Returns the index.
 ///
 /// The walk runs on the calling thread and `sink` on a thread of its own.
-/// Each part is encoded on one of `threads` worker threads; `0` is treated as
-/// 1. The frames do not depend on the number of threads.
+/// Each part is encoded on one of `threads` worker threads, and `0` is
+/// treated as 1. The frames do not depend on the number of threads.
 ///
 /// # Errors
 /// [`WriteError`] if the walk failed (its [`WalkError`] is inside the
@@ -243,7 +243,7 @@ pub fn write_frames(
         let mut sequence = 0;
         let walked = walk_parts(root, walk_options, &mut |part| {
             if permit_receiver.recv().is_err() || job_sender.send((sequence, part)).is_err() {
-                // The sink's thread stopped; its own error is the one returned.
+                // The sink's thread stopped. Its own error is the one returned.
                 return Err(Report::new(WalkError));
             }
             sequence += 1;

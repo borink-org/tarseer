@@ -2,7 +2,7 @@
 //!
 //! [`Zstd`] is a [`Codec`] and a [`Format`]. Pass it to
 //! [`write_file`](crate::file::write_file) and
-//! [`ManifestFile::parse`](crate::file::ManifestFile::parse); the
+//! [`ManifestFile::parse`](crate::file::ManifestFile::parse). The
 //! [`file`](mod@crate::file) module has the procedure and an example.
 //!
 //! # Layout

@@ -84,7 +84,7 @@ impl Directory {
 
     /// Reads and sorts the directory's entries.
     // `&mut self` is the other readers', whose open directory keeps the
-    // listing's place; this one opens the directory anew.
+    // listing's place. This reader opens the directory anew.
     pub fn list(&mut self, scratch: &mut ReaderScratch) -> io::Result<DirectoryListing> {
         let mut listing = DirectoryListing::in_buffers(&mut scratch.spare);
         for entry in fs::read_dir(&self.path)? {

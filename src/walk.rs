@@ -19,11 +19,11 @@
 //!
 //! By default the walk reads each entry's size, modification time and
 //! permission bits. With [`Metadata::Kinds`] it reads only what listing a
-//! directory gives, the names and kinds, and the targets of symlinks; that
+//! directory gives, the names and kinds, and the targets of symlinks. That
 //! saves a lookup of every entry. The parts are the same either way, and
 //! [`read_metadata`] fills one in later. A consumer that opens each file, such
 //! as a copy, can instead record a file's metadata from the open file with
-//! `read_file_metadata` (Unix), which needs no second lookup.
+//! `read_file_metadata` (Unix). That needs no second lookup.
 //!
 //! # Walk order
 //!
@@ -302,8 +302,8 @@ pub enum Metadata {
     ///
     /// On Windows a file's size and times come from its directory's
     /// listing, which costs no call. NTFS keeps a copy of them in the entry
-    /// of each of the file's names, and when the file is written through
-    /// one name, the entries of its other names keep the old size and times
+    /// of each of the file's names. When the file is written through one
+    /// name, the entries of its other names keep the old size and times
     /// until the file is opened through them. A file with several hard
     /// links, changed through another name, is then recorded as it was.
     /// Directories are read from the directory itself and are not affected.

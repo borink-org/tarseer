@@ -14,7 +14,7 @@ use crate::manifest::TreePart;
 /// modification time and mode 0: the entry may be gone since the walk.
 ///
 /// Each directory that holds a row is opened once, relative to the one above
-/// it, and each row is read relative to its directory, so this costs what
+/// it, and each row is read relative to its directory. This costs what
 /// reading the metadata in the walk would have. Parts do not depend on each
 /// other: read them on any thread, while their files are already being
 /// copied.
@@ -65,11 +65,11 @@ pub fn read_metadata(root: &Path, part: &mut TreePart) -> io::Result<usize> {
 /// records it in `row` as a walk with [`Metadata::Full`](super::Metadata)
 /// would have.
 ///
-/// For a consumer that opens every file anyway, such as a copy, this is one
-/// call on the open file and no lookup of its name, where [`read_metadata`]
+/// A consumer that opens every file anyway, such as a copy, makes one call on
+/// the open file here, with no lookup of the file's name. [`read_metadata`]
 /// looks every row up again. The metadata is then that of the file as it was
-/// opened, not as it was listed. Directories and symlinks are not opened this
-/// way; [`read_metadata`] reads those.
+/// opened, which may differ from the file as it was listed. Directories and
+/// symlinks are not opened this way, and [`read_metadata`] reads those.
 ///
 /// # Errors
 /// If the metadata cannot be read, or `file` is not a regular file, for one

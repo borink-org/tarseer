@@ -90,7 +90,7 @@ pub trait Format: Send + Sync {
     }
 
     /// Writes what comes after the last frame. `frames` has the sizes of
-    /// every frame written, in order; the last one is the index.
+    /// every frame written, in order. The last one is the index.
     ///
     /// # Errors
     /// [`WriteError`] if the sizes cannot be recorded in this format, or if
