@@ -12,8 +12,7 @@ use error_stack::{Report, ResultExt as _};
 
 use super::assemble::{CutList, RowRange, RowSource, WholeSubtree};
 use super::pool::{BuiltPart, UnitSlot, Waited, WorkerPool};
-use super::reader::ReaderScratch;
-use super::scan::{DirectoryScan, ScanItem, ScanJob, Scanner, child_path};
+use super::scan::{DirectoryScan, ScanItem, ScanJob, ScanScratch, Scanner, child_path};
 use super::{Cancelled, OnError, WalkError, WalkOptions, estimate};
 use crate::manifest::{EntryKind, TreePart};
 
@@ -108,7 +107,7 @@ pub(super) struct Walker<'w> {
     // The position and the estimate of each finished child of the measuring
     // levels, those of the outer levels first.
     completed: Vec<(usize, u64)>,
-    scratch: ReaderScratch,
+    scratch: ScanScratch,
     // How many parts were cut, and how many were given to the sink.
     cuts: usize,
     delivered: usize,
@@ -134,7 +133,7 @@ impl<'w> Walker<'w> {
             stack: Vec::new(),
             measuring: 1,
             completed: Vec::new(),
-            scratch: ReaderScratch::default(),
+            scratch: ScanScratch::default(),
             cuts: 0,
             delivered: 0,
         }

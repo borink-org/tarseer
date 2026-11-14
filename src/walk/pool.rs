@@ -24,10 +24,9 @@ use error_stack::{Report, ResultExt as _};
 
 use super::assemble::CutList;
 use super::cut::{UnitSource, WalkUnit};
-use super::reader::ReaderScratch;
 use super::scan::{
-    AddedScan, DirectoryScan, LastScan, ScanBatch, ScanItem, ScanJob, ScanRows, Scanner,
-    SpareRowBuffers, child_path, text_of,
+    AddedScan, DirectoryScan, LastScan, ScanBatch, ScanItem, ScanJob, ScanRows, ScanScratch,
+    Scanner, SpareRowBuffers, child_path, text_of,
 };
 use super::{WalkError, WalkOptions, estimate};
 use crate::in_order::InOrder;
@@ -391,7 +390,7 @@ impl<'a> WorkerPool<'a> {
     /// Runs one worker until the pool is closed.
     pub fn run_worker(&self) {
         let _broken = BreakOnPanic(self);
-        let mut scratch = ReaderScratch::default();
+        let mut scratch = ScanScratch::default();
         while let Some(assignment) = self.next_assignment() {
             match assignment {
                 Assignment::Build(number, cut_list) => {
@@ -487,7 +486,7 @@ impl<'a> WorkerPool<'a> {
     fn read_subtree(
         &self,
         queued: QueuedScan,
-        scratch: &mut ReaderScratch,
+        scratch: &mut ScanScratch,
         handover: &mut Handover,
     ) -> bool {
         let QueuedScan {
@@ -568,7 +567,7 @@ impl<'a> WorkerPool<'a> {
         read: &mut SubtreeRead,
         job: ScanJob,
         place: usize,
-        scratch: &mut ReaderScratch,
+        scratch: &mut ScanScratch,
         handover: &mut Handover,
     ) -> bool {
         handover.make_room(&self.spares);

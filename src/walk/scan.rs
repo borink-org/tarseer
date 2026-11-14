@@ -6,7 +6,7 @@
 
 use std::io;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -543,6 +543,14 @@ impl HeldDirectories {
     }
 }
 
+/// What one thread uses for every scan it makes.
+#[derive(Default)]
+pub(super) struct ScanScratch {
+    reader: ReaderScratch,
+    // The root and the path of a directory that is opened by its path.
+    opened_path: PathBuf,
+}
+
 /// What every scan of one walk shares.
 pub(super) struct Scanner<'a> {
     pub root: &'a Path,
@@ -608,7 +616,7 @@ impl<'a> Scanner<'a> {
         &self,
         job: ScanJob,
         path: &str,
-        scratch: &mut ReaderScratch,
+        scratch: &mut ScanScratch,
         release: &mut dyn FnMut() -> bool,
     ) -> ScanOutput {
         let mut batch = ScanBatch::default();
@@ -624,7 +632,7 @@ impl<'a> Scanner<'a> {
         &self,
         job: ScanJob,
         path: &str,
-        scratch: &mut ReaderScratch,
+        scratch: &mut ScanScratch,
         release: &mut dyn FnMut() -> bool,
         batch: &mut ScanBatch,
     ) -> AddedScan {
@@ -707,7 +715,7 @@ impl<'a> Scanner<'a> {
         &self,
         job: ScanJob,
         path: &str,
-        scratch: &mut ReaderScratch,
+        scratch: &mut ScanScratch,
         release: &mut dyn FnMut() -> bool,
         batch: &mut ScanBatch,
     ) {
@@ -731,9 +739,10 @@ impl<'a> Scanner<'a> {
                 }
                 Ok(directory)
             }
-            OpenedAhead::NotOpened => self.open_by_path(path, release),
+            OpenedAhead::NotOpened => self.open_by_path(path, &mut scratch.opened_path, release),
         };
-        let listing = directory.and_then(|mut directory| Ok((directory.list(scratch)?, directory)));
+        let listing = directory
+            .and_then(|mut directory| Ok((directory.list(&mut scratch.reader)?, directory)));
         let (mut listing, directory) = match listing {
             Ok(listed) => listed,
             Err(error) => {
@@ -773,7 +782,7 @@ impl<'a> Scanner<'a> {
             };
             self.read_entries(&within, 0, batch);
             // The listing's buffers serve the next directory.
-            scratch.spare = listing.into_buffers();
+            scratch.reader.spare = listing.into_buffers();
             return;
         }
         // The scans of the later windows need the path too, and they outlive
@@ -853,11 +862,20 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    // Opens a directory by its path, for a job that holds none.
-    fn open_by_path(&self, path: &str, release: &mut dyn FnMut() -> bool) -> io::Result<Directory> {
-        let path = self.root.join(path);
+    // Opens a directory by its path, for a job that holds none. `opened` is
+    // one buffer for the root joined with the path of every such directory,
+    // where a new `PathBuf` would allocate for each.
+    fn open_by_path(
+        &self,
+        path: &str,
+        opened: &mut PathBuf,
+        release: &mut dyn FnMut() -> bool,
+    ) -> io::Result<Directory> {
+        opened.clear();
+        opened.push(self.root);
+        opened.push(path);
         loop {
-            match Directory::open_root(&path) {
+            match Directory::open_root(opened) {
                 Err(error) if Directory::out_of_handles(&error) => {
                     self.held.ran_out();
                     if !release() {
@@ -1101,7 +1119,7 @@ mod tests {
 
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-    use super::{ReaderScratch, ScanJob, Scanner, WalkOptions};
+    use super::{ScanJob, ScanScratch, Scanner, WalkOptions};
 
     #[test]
     fn a_scan_with_no_descriptor_left_asks_for_a_release_and_goes_on() {
@@ -1125,7 +1143,7 @@ mod tests {
         let output = scanner.scan(
             ScanJob::root(),
             "",
-            &mut ReaderScratch::default(),
+            &mut ScanScratch::default(),
             &mut || {
                 asked += 1;
                 taken.pop().is_some()
