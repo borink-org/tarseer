@@ -46,6 +46,10 @@
 //!   and is cut by these same rules;
 //! - a directory's own row goes into the first part of its contents.
 //!
+//! A sibling run does not go on past the end of its directory. The last run
+//! of a directory can therefore hold much less than the budget. So can the
+//! run before a child that does not fit.
+//!
 //! Where a cut falls depends only on the tree, the filter and the budget,
 //! never on how the walk was scheduled.
 //!
@@ -95,9 +99,10 @@
 //!
 //! With threads, the walk limits the rows that have been read and not yet
 //! given to the sink. The limit is the rows of two budgets, at 64 bytes a
-//! row, plus 2,048 rows for each thread. A thread looks at the limit between
-//! two directories, so the rows can pass it by what the threads read before
-//! they look again. The limit counts rows and not bytes: long names and link
+//! row, plus 2,048 rows for each of the [`WalkOptions::threads`] it starts
+//! with. Threads that a walk on Linux adds later do not raise it. A thread
+//! looks at the limit between two directories, so the rows can pass it by
+//! what the threads read before they look again. The limit counts rows and not bytes: long names and link
 //! targets take more memory for the same number of rows. At the limit the
 //! threads read only the directory the walk waits for. They also read below
 //! the directory whose subtree the walk is still measuring against the

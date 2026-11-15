@@ -240,8 +240,9 @@ impl<'a> WorkerPool<'a> {
             scanner,
             budget: options.budget,
             row_limit: RowLimit {
-                // On top of the budgets, what every worker may have read and
-                // not handed over.
+                // On top of the budgets, what each worker the walk starts with
+                // may have read and not handed over. Workers added later do
+                // not raise the limit.
                 rows: budget_rows
                     .saturating_mul(BUDGETS_HELD)
                     .saturating_add(options.threads.saturating_mul(HANDOVER_ENTRIES)),
