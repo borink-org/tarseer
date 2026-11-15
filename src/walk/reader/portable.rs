@@ -6,18 +6,23 @@ use std::fs::{self, DirEntry, FileType, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{Kind, Listed, Listing, Spare, Stat};
+use super::{DirectoryListing, ListedEntry, ListedKind, ListingBuffers, Stat};
 use crate::manifest::Timestamp;
 
 /// This reader needs no buffer of its own.
 #[derive(Default)]
-pub struct Scratch {
-    /// See [`Spare`].
-    pub spare: Spare,
+pub struct ReaderScratch {
+    /// See [`ListingBuffers`].
+    pub spare: ListingBuffers,
 }
 
+/// Does nothing. This reader keeps no directory open ahead of its scan.
+pub fn reserve_handles(_: usize) {}
+
+/// The entry that `std` gave for each listed entry, by slot. The entry's
+/// metadata is read through it.
 #[derive(Default)]
-pub struct Held {
+pub struct ReaderData {
     entries: Vec<DirEntry>,
 }
 
@@ -50,9 +55,9 @@ impl Directory {
 
     /// Opens the directory `listed` names inside this one.
     #[allow(clippy::unnecessary_wraps)]
-    pub fn open_child(&self, listed: &Listed, listing: &Listing) -> io::Result<Self> {
+    pub fn open_child(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Self> {
         Ok(Self {
-            path: listing.held.entries[listed.slot as usize].path(),
+            path: listing.reader_data.entries[listed.slot as usize].path(),
         })
     }
 
@@ -79,9 +84,9 @@ impl Directory {
 
     /// Reads and sorts the directory's entries.
     // `&mut self` is the other readers', whose open directory keeps the
-    // listing's place; this one opens the directory anew.
-    pub fn list(&mut self, scratch: &mut Scratch) -> io::Result<Listing> {
-        let mut listing = Listing::from_spare(&mut scratch.spare);
+    // listing's place. This reader opens the directory anew.
+    pub fn list(&mut self, scratch: &mut ReaderScratch) -> io::Result<DirectoryListing> {
+        let mut listing = DirectoryListing::in_buffers(&mut scratch.spare);
         for entry in fs::read_dir(&self.path)? {
             let entry = match entry {
                 Ok(entry) => entry,
@@ -99,18 +104,18 @@ impl Directory {
                     continue;
                 }
             };
-            let slot = listing.held.entries.len();
+            let slot = listing.reader_data.entries.len();
             let listed = match name.to_str() {
-                Some(name) => Listed::new(
+                Some(name) => ListedEntry::new(
                     listing.names_mut(),
                     name.as_bytes(),
                     kind_of(file_type),
                     slot,
                 ),
-                None => Listed::new(
+                None => ListedEntry::new(
                     listing.names_mut(),
                     name.to_string_lossy().as_bytes(),
-                    Kind::NonUtf8,
+                    ListedKind::NonUtf8,
                     slot,
                 ),
             };
@@ -120,15 +125,15 @@ impl Directory {
                 break;
             };
             listing.entries.push(listed);
-            listing.held.entries.push(entry);
+            listing.reader_data.entries.push(entry);
         }
         listing.sort();
         Ok(listing)
     }
 
     /// Reads the metadata of `listed`, without following a symlink.
-    pub fn stat(&self, listed: &Listed, listing: &Listing) -> io::Result<Stat> {
-        let metadata = listing.held.entries[listed.slot as usize].metadata()?;
+    pub fn stat(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Stat> {
+        let metadata = listing.reader_data.entries[listed.slot as usize].metadata()?;
         Ok(converted(&metadata))
     }
 
@@ -142,11 +147,11 @@ impl Directory {
     /// UTF-8.
     pub fn read_link(
         &self,
-        listed: &Listed,
-        listing: &Listing,
+        listed: &ListedEntry,
+        listing: &DirectoryListing,
         into: &mut String,
     ) -> io::Result<bool> {
-        let target = fs::read_link(listing.held.entries[listed.slot as usize].path())?;
+        let target = fs::read_link(listing.reader_data.entries[listed.slot as usize].path())?;
         let Some(target) = target.to_str() else {
             return Ok(false);
         };
@@ -167,17 +172,17 @@ pub fn stat_fd(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<Stat> {
     Ok(converted(&file.metadata()?))
 }
 
-fn kind_of(file_type: FileType) -> Kind {
+fn kind_of(file_type: FileType) -> ListedKind {
     if file_type.is_symlink() {
-        Kind::Symlink {
+        ListedKind::Symlink {
             directory: symlink_is_directory(file_type),
         }
     } else if file_type.is_dir() {
-        Kind::Directory
+        ListedKind::Directory
     } else if file_type.is_file() {
-        Kind::File
+        ListedKind::File
     } else {
-        Kind::Special
+        ListedKind::Special
     }
 }
 

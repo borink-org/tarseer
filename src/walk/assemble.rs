@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use error_stack::Report;
 
-use super::scan::{Item, Rows, Scanned};
+use super::scan::{DirectoryScan, ScanItem, ScanRows};
 use crate::manifest::{TreePart, TreePartFull};
 
 /// Rows that follow one another in walk order: the items `from..to` of one
 /// scan, which are entries of one directory.
 pub(super) struct RowRange {
-    pub rows: Arc<Rows>,
+    pub rows: Arc<ScanRows>,
     pub from: usize,
     pub to: usize,
     /// How many directories lie between the root and these entries.
@@ -44,11 +44,12 @@ impl RowRange {
     }
 }
 
-/// A whole subtree that the walk took as one: the scans of its directories in
-/// walk order, the root's first. The root's own row is not among them, since
-/// the scan of its parent found that.
-pub(super) struct Subtree {
-    pub scans: Vec<Scanned>,
+/// A whole subtree that the walk took in as one unit.
+pub(super) struct WholeSubtree {
+    /// The scans of the subtree's directories in walk order, that of its own
+    /// root first. The row of that root is not among their items: the scan of
+    /// its parent found it. Each scan read its directory to the end.
+    pub scans: Vec<DirectoryScan>,
     /// How many directories lie between the root of the walk and the entries
     /// of the subtree's root.
     pub depth: usize,
@@ -60,7 +61,7 @@ pub(super) struct Subtree {
 /// one scan, or a whole subtree.
 pub(super) enum RowSource {
     Range(RowRange),
-    Subtree(Subtree),
+    Subtree(WholeSubtree),
 }
 
 impl RowSource {
@@ -80,7 +81,7 @@ impl RowSource {
     }
 }
 
-/// Everything a part is built from: what a cut writes down.
+/// Everything a part is built from. A cut writes it down.
 pub(super) struct CutList {
     /// The names of the open directories above the first row, from the root
     /// down.
@@ -90,8 +91,10 @@ pub(super) struct CutList {
 }
 
 impl CutList {
-    pub fn assemble(&self) -> Result<TreePart, Report<TreePartFull>> {
-        // Counted first, so that the part is allocated once and never grows.
+    /// Builds the part.
+    pub fn build_part(&self) -> Result<TreePart, Report<TreePartFull>> {
+        // The rows are counted first, so that the part is allocated once and
+        // never grows.
         let mut room = Room {
             bytes: self.stem.iter().map(String::len).sum(),
             ..Room::default()
@@ -100,8 +103,8 @@ impl CutList {
             match source {
                 RowSource::Range(range) => room.add(&range.rows, range.from..range.to),
                 RowSource::Subtree(subtree) => {
-                    for scanned in &subtree.scans {
-                        room.add(&scanned.rows, scanned.items.clone());
+                    for scan in &subtree.scans {
+                        room.add(&scan.rows, scan.items.clone());
                     }
                 }
             }
@@ -125,17 +128,18 @@ impl CutList {
             match source {
                 RowSource::Range(range) => {
                     for item in &range.rows.items[range.from..range.to] {
-                        push(&mut part, &mut nodes, &range.rows, item, range.depth)?;
+                        push_item(&mut part, &mut nodes, &range.rows, item, range.depth)?;
                     }
                 }
-                RowSource::Subtree(subtree) => unfold(&mut part, &mut nodes, subtree)?,
+                RowSource::Subtree(subtree) => push_subtree(&mut part, &mut nodes, subtree)?,
             }
         }
         Ok(part)
     }
 }
 
-// What a part's rows take.
+// The room a part's rows take: how many there are of each kind, and the
+// bytes of their text.
 #[derive(Default)]
 struct Room {
     directories: usize,
@@ -145,22 +149,22 @@ struct Room {
 }
 
 impl Room {
-    fn add(&mut self, rows: &Rows, items: std::ops::Range<usize>) {
+    fn add(&mut self, rows: &ScanRows, items: std::ops::Range<usize>) {
         for item in &rows.items[items] {
             match *item {
-                Item::Directory { name, .. } => {
+                ScanItem::Directory { name, .. } => {
                     self.directories += 1;
                     self.bytes += name.len();
                 }
-                Item::File { name, .. } => {
+                ScanItem::File { name, .. } => {
                     self.files += 1;
                     self.bytes += name.len();
                 }
-                Item::Symlink { name, target, .. } => {
+                ScanItem::Symlink { name, target, .. } => {
                     self.symlinks += 1;
                     self.bytes += name.len() + target.len();
                 }
-                Item::Skipped { .. } | Item::Failed { .. } => {}
+                ScanItem::Skipped { .. } | ScanItem::Failed { .. } => {}
             }
         }
     }
@@ -168,16 +172,16 @@ impl Room {
 
 // Adds `item`, an entry of the directory at `depth`, to `part`. Returns `true`
 // if it is a directory.
-fn push(
+fn push_item(
     part: &mut TreePart,
     nodes: &mut Vec<u32>,
-    rows: &Rows,
-    item: &Item,
+    rows: &ScanRows,
+    item: &ScanItem,
     depth: usize,
 ) -> Result<bool, Report<TreePartFull>> {
     let parent = nodes[depth];
     match *item {
-        Item::Directory {
+        ScanItem::Directory {
             name, mtime, mode, ..
         } => {
             let node = part.push_directory(parent, rows.text(name), mtime, mode)?;
@@ -185,57 +189,45 @@ fn push(
             nodes.push(node);
             return Ok(true);
         }
-        Item::File {
+        ScanItem::File {
             name,
             size,
             mtime,
             mode,
         } => part.push_file(parent, rows.text(name), size, mtime, mode)?,
-        Item::Symlink {
+        ScanItem::Symlink {
             name,
             target,
             mtime,
             directory,
         } => part.push_symlink(parent, rows.text(name), rows.text(target), mtime, directory)?,
-        Item::Skipped { .. } | Item::Failed { .. } => {}
+        ScanItem::Skipped { .. } | ScanItem::Failed { .. } => {}
     }
     Ok(false)
 }
 
 // Adds the rows of a whole subtree in walk order. Its scans are in the order
-// the walk would enter their directories, so a directory's scan is the next
-// one that has not been read. No recursion: a subtree may be very deep.
-fn unfold(
+// in which the walk would enter their directories, so the scan of a directory
+// is the next one that has not been read. The function does not recurse,
+// because a subtree may be very deep.
+fn push_subtree(
     part: &mut TreePart,
     nodes: &mut Vec<u32>,
-    subtree: &Subtree,
+    subtree: &WholeSubtree,
 ) -> Result<(), Report<TreePartFull>> {
-    // The directories being read: the scan, the next item in it, the depth.
-    let first = subtree
-        .scans
-        .first()
-        .map_or(0, |scanned| scanned.items.start);
+    // The directories being read. Each has the index of its scan, the next
+    // item of that scan, and its depth.
+    let first = subtree.scans.first().map_or(0, |scan| scan.items.start);
     let mut open = vec![(0, first, subtree.depth)];
     let mut unread = 1;
-    while let Some((scan, next, depth)) = open.last_mut() {
-        let scanned = &subtree.scans[*scan];
-        let Some(item) = scanned
-            .items
-            .contains(next)
-            .then(|| &scanned.rows.items[*next])
-        else {
-            // The rest of a large directory is a scan of its own.
-            if scanned.next.is_some() {
-                (*scan, *next) = (unread, subtree.scans[unread].items.start);
-                unread += 1;
-            } else {
-                open.pop();
-            }
+    while let Some(&mut (index, ref mut next, depth)) = open.last_mut() {
+        let scan = &subtree.scans[index];
+        let Some(item) = scan.items.contains(next).then(|| &scan.rows.items[*next]) else {
+            open.pop();
             continue;
         };
         *next += 1;
-        let depth = *depth;
-        if push(part, nodes, &scanned.rows, item, depth)? {
+        if push_item(part, nodes, &scan.rows, item, depth)? {
             open.push((unread, subtree.scans[unread].items.start, depth + 1));
             unread += 1;
         }

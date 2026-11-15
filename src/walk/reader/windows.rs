@@ -14,7 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
-use super::{Kind, Listed, Listing, Spare, Stat};
+use super::{DirectoryListing, ListedEntry, ListedKind, ListingBuffers, Stat};
 use crate::manifest::Timestamp;
 
 // A reparse point whose tag says it names another file: a symlink or a
@@ -29,18 +29,21 @@ const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 /// Where a listing is read. One buffer serves every directory, because a
 /// listing is copied out of it before the next directory is read.
 #[derive(Default)]
-pub struct Scratch {
+pub struct ReaderScratch {
     buffer: Buffer,
     name: String,
-    /// See [`Spare`].
-    pub spare: Spare,
+    /// See [`ListingBuffers`].
+    pub spare: ListingBuffers,
 }
 
 /// What the listing said of each entry, by slot: its metadata costs no call.
 #[derive(Default)]
-pub struct Held {
+pub struct ReaderData {
     entries: Vec<Metadata>,
 }
+
+/// Does nothing. Windows has no limit on handles that a walk comes near.
+pub fn reserve_handles(_: usize) {}
 
 /// An open directory.
 pub struct Directory {
@@ -64,7 +67,7 @@ impl Directory {
     }
 
     /// Opens the directory `listed` names inside this one.
-    pub fn open_child(&self, listed: &Listed, listing: &Listing) -> io::Result<Self> {
+    pub fn open_child(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Self> {
         self.open_name(name_of(listed, listing))
     }
 
@@ -91,8 +94,8 @@ impl Directory {
     /// listing's place, so one listing of it runs at a time.
     // The signature is the portable reader's, which can fail here.
     #[allow(clippy::unnecessary_wraps)]
-    pub fn list(&mut self, scratch: &mut Scratch) -> io::Result<Listing> {
-        let mut listing = Listing::from_spare(&mut scratch.spare);
+    pub fn list(&mut self, scratch: &mut ReaderScratch) -> io::Result<DirectoryListing> {
+        let mut listing = DirectoryListing::in_buffers(&mut scratch.spare);
         let name = &mut scratch.name;
         let read = self.directory.list(&mut scratch.buffer, |entry| {
             name.clear();
@@ -104,18 +107,19 @@ impl Directory {
                 }));
             }
             let kind = if lossy {
-                Kind::NonUtf8
+                ListedKind::NonUtf8
             } else {
                 kind_of(&entry.metadata)
             };
-            let slot = listing.held.entries.len();
-            let Some(listed) = Listed::new(listing.names_mut(), name.as_bytes(), kind, slot) else {
+            let slot = listing.reader_data.entries.len();
+            let Some(listed) = ListedEntry::new(listing.names_mut(), name.as_bytes(), kind, slot)
+            else {
                 let error = io::Error::other("the listing is larger than 4 GiB");
                 listing.failures.push((error, None, "listing"));
                 return false;
             };
             listing.entries.push(listed);
-            listing.held.entries.push(entry.metadata);
+            listing.reader_data.entries.push(entry.metadata);
             true
         });
         if let Err(error) = read {
@@ -128,8 +132,10 @@ impl Directory {
     /// Reads the metadata of `listed`, as its listing gave it.
     // The signature is the other readers', which make a call here.
     #[allow(clippy::unnecessary_wraps, clippy::unused_self)]
-    pub fn stat(&self, listed: &Listed, listing: &Listing) -> io::Result<Stat> {
-        Ok(converted(&listing.held.entries[listed.slot as usize]))
+    pub fn stat(&self, listed: &ListedEntry, listing: &DirectoryListing) -> io::Result<Stat> {
+        Ok(converted(
+            &listing.reader_data.entries[listed.slot as usize],
+        ))
     }
 
     /// Reads the metadata of this directory.
@@ -142,8 +148,8 @@ impl Directory {
     /// UTF-16.
     pub fn read_link(
         &self,
-        listed: &Listed,
-        listing: &Listing,
+        listed: &ListedEntry,
+        listing: &DirectoryListing,
         into: &mut String,
     ) -> io::Result<bool> {
         with_wide(name_of(listed, listing), |name| {
@@ -181,24 +187,24 @@ fn with_wide<R>(name: &str, with: impl FnOnce(&[u16]) -> R) -> R {
     with(&units[..length])
 }
 
-fn name_of<'l>(listed: &Listed, listing: &'l Listing) -> &'l str {
+fn name_of<'l>(listed: &ListedEntry, listing: &'l DirectoryListing) -> &'l str {
     listing
         .name_text(listed)
         .expect("only entries with UTF-8 names are opened")
 }
 
-fn kind_of(metadata: &Metadata) -> Kind {
+fn kind_of(metadata: &Metadata) -> ListedKind {
     let directory = metadata.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     if metadata.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         && metadata.reparse_tag & NAME_SURROGATE != 0
     {
-        Kind::Symlink {
+        ListedKind::Symlink {
             directory: Some(directory),
         }
     } else if directory {
-        Kind::Directory
+        ListedKind::Directory
     } else {
-        Kind::File
+        ListedKind::File
     }
 }
 
@@ -210,7 +216,7 @@ fn converted(metadata: &Metadata) -> Stat {
         kind,
         size: metadata.size,
         mtime: Some(timestamp(metadata.last_write)),
-        mode: match (kind == Kind::Directory, readonly) {
+        mode: match (kind == ListedKind::Directory, readonly) {
             (true, true) => 0o555,
             (true, false) => 0o755,
             (false, true) => 0o444,

@@ -22,10 +22,13 @@
 //! # Memory
 //!
 //! Each worker thread keeps one [`Encoder`], one JSON buffer and one output
-//! buffer, and reuses them for every part. The walk waits when every thread is
-//! busy and the queue of sealed parts, one slot per thread, is full.
+//! buffer, and reuses them for every part. At most twice as many parts as
+//! there are worker threads are in flight: queued, being encoded, waiting for
+//! an earlier part, or with the sink. The walk hands out its next part only
+//! when the sink has taken one of them. A slow encoder or a slow sink
+//! therefore stops the walk. The index holds one entry for each part, and
+//! grows with the walk.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
@@ -34,11 +37,15 @@ use std::thread;
 
 use error_stack::{Report, ResultExt as _};
 
+use crate::in_order::InOrder;
 use crate::manifest::{Index, PartEntry, TreePart};
-use crate::walk::{WalkError, WalkOptions, walk_parts};
+use crate::walk::{WalkError, WalkOptions, reserve_walk_handles, walk_parts};
 
 /// The number of worker threads the `tarseer` command uses.
 pub const DEFAULT_THREADS: usize = 2;
+
+// The parts in flight for each worker thread.
+const PARTS_PER_THREAD: usize = 2;
 
 /// The frames could not be written.
 ///
@@ -140,6 +147,21 @@ pub struct Frame {
     pub raw_len: u64,
 }
 
+// Tells the thread that orders the frames that an encoder panicked. That
+// thread would otherwise wait for the encoder's part, and the walk for a
+// permit.
+struct FailedOnPanic<'a>(&'a mpsc::Sender<Result<Encoded, Report<WriteError>>>);
+
+impl Drop for FailedOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.0.send(Err(
+                Report::new(WriteError).attach("an encoder thread panicked")
+            ));
+        }
+    }
+}
+
 // An encoded part on its way to the sink, with its index entry.
 struct Encoded {
     sequence: usize,
@@ -152,8 +174,8 @@ struct Encoded {
 /// the frame of the index. Returns the index.
 ///
 /// The walk runs on the calling thread and `sink` on a thread of its own.
-/// Each part is encoded on one of `threads` worker threads; `0` is treated as
-/// 1. The frames do not depend on the number of threads.
+/// Each part is encoded on one of `threads` worker threads, and `0` is
+/// treated as 1. The frames do not depend on the number of threads.
 ///
 /// # Errors
 /// [`WriteError`] if the walk failed (its [`WalkError`] is inside the
@@ -171,6 +193,8 @@ pub fn write_frames(
 ) -> Result<Index, Report<WriteError>> {
     let threads = threads.max(1);
     let part_sink = &mut *sink;
+    // Before any thread starts: see `reserve_walk_handles`.
+    reserve_walk_handles(walk_options);
 
     let (in_order, walked) = thread::scope(|scope| {
         // Bounded, so a walk that outruns encoding waits instead of queueing
@@ -178,10 +202,18 @@ pub fn write_frames(
         let (job_sender, job_receiver) = mpsc::sync_channel::<(usize, TreePart)>(threads);
         let job_receiver = Arc::new(Mutex::new(job_receiver));
         let (done_sender, done_receiver) = mpsc::channel();
+        // One permit for each part in flight. The walk takes one to hand out
+        // a part, and it comes back once the sink took the part.
+        let permits = threads * PARTS_PER_THREAD;
+        let (permit_sender, permit_receiver) = mpsc::sync_channel(permits);
+        for _ in 0..permits {
+            permit_sender.send(()).expect("the receiver is here");
+        }
         for _ in 0..threads {
             let job_receiver = Arc::clone(&job_receiver);
             let done_sender = done_sender.clone();
             scope.spawn(move || {
+                let _failed = FailedOnPanic(&done_sender);
                 let mut worker = match Worker::new(codec) {
                     Ok(worker) => worker,
                     Err(report) => {
@@ -205,12 +237,13 @@ pub fn write_frames(
         // walk's next send fails instead of waiting forever.
         drop(job_receiver);
         drop(done_sender);
-        let orderer = scope.spawn(move || hand_out_in_order(done_receiver, part_sink));
+        let orderer =
+            scope.spawn(move || hand_out_in_order(done_receiver, part_sink, &permit_sender));
 
         let mut sequence = 0;
         let walked = walk_parts(root, walk_options, &mut |part| {
-            if job_sender.send((sequence, part)).is_err() {
-                // The sink's thread stopped; its own error is the one returned.
+            if permit_receiver.recv().is_err() || job_sender.send((sequence, part)).is_err() {
+                // The sink's thread stopped. Its own error is the one returned.
                 return Err(Report::new(WalkError));
             }
             sequence += 1;
@@ -255,7 +288,7 @@ impl Worker {
 
     fn encode(&mut self, sequence: usize, part: &TreePart) -> Result<Encoded, Report<WriteError>> {
         // An eighth more than the estimate, so that the JSON fits.
-        room(&mut self.line, part.estimate() + part.estimate() / 8);
+        clear_with_room(&mut self.line, part.estimate() + part.estimate() / 8);
         part.write_json(&mut self.line).change_context(WriteError)?;
         self.line.push(b'\n');
         self.encoder.encode(&self.line, &mut self.frame)?;
@@ -269,9 +302,10 @@ impl Worker {
 }
 
 /// Empties `buffer` and makes room in it for `bytes`. A buffer that is too
-/// small is replaced, not grown: growing would copy what it held, which is of
-/// no more use, and an allocator may copy it into memory it has not touched.
-pub(crate) fn room(buffer: &mut Vec<u8>, bytes: usize) {
+/// small is replaced and not grown. Growing would copy what it held, which is
+/// of no more use, and an allocator may copy it into memory it has not
+/// touched.
+pub(crate) fn clear_with_room(buffer: &mut Vec<u8>, bytes: usize) {
     if buffer.capacity() < bytes {
         *buffer = Vec::with_capacity(bytes);
     } else {
@@ -279,27 +313,29 @@ pub(crate) fn room(buffer: &mut Vec<u8>, bytes: usize) {
     }
 }
 
-// Hand encoded parts to the sink as they arrive, holding back any that come
-// early. Returns the index entries.
+// Hands the encoded parts to the sink in walk order. A part that arrives
+// before an earlier one is kept until its turn. Returns the index entries.
 fn hand_out_in_order(
     done: Receiver<Result<Encoded, Report<WriteError>>>,
     sink: &mut (dyn FnMut(Frame) -> Result<(), Report<WriteError>> + Send),
+    permits: &mpsc::SyncSender<()>,
 ) -> Result<Vec<PartEntry>, Report<WriteError>> {
-    let mut early = BTreeMap::new();
+    let mut early = InOrder::default();
     let mut entries = Vec::new();
     for encoded in done {
         let encoded = encoded?;
-        early.insert(encoded.sequence, encoded);
-        while let Some(encoded) = early.remove(&entries.len()) {
+        early.keep(encoded.sequence, encoded);
+        while let Some(encoded) = early.take_next() {
             sink(Frame {
                 kind: FrameKind::Part(entries.len()),
                 bytes: encoded.bytes,
                 raw_len: encoded.raw_len,
             })?;
             entries.push(encoded.entry);
+            let _ = permits.send(());
         }
     }
-    if let Some(&sequence) = early.keys().next() {
+    if let Some(sequence) = early.first_kept() {
         return Err(WriteError).attach_with(|| {
             format!(
                 "part {} never arrived, but part {sequence} did",
@@ -310,6 +346,12 @@ fn hand_out_in_order(
     Ok(entries)
 }
 
+/// Returns a [`ReadError`] whose report says in `what` which rule of the
+/// format the bytes break.
+pub(crate) fn read_error<T>(what: impl FnOnce() -> String) -> Result<T, Report<ReadError>> {
+    Err(ReadError).attach_with(what)
+}
+
 /// Decodes one frame and returns its line of JSON, without the newline.
 ///
 /// # Errors
@@ -318,7 +360,7 @@ fn hand_out_in_order(
 pub fn decode_line(codec: &dyn Codec, frame: &[u8]) -> Result<Vec<u8>, Report<ReadError>> {
     let mut line = codec.decode(frame)?;
     if line.pop() != Some(b'\n') {
-        return Err(ReadError).attach_with(|| "the frame does not end in a newline".to_owned());
+        return read_error(|| "the frame does not end in a newline".to_owned());
     }
     Ok(line)
 }

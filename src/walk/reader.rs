@@ -25,15 +25,15 @@ cfg_select! {
 
 #[cfg(unix)]
 pub(super) use imp::stat_fd;
-pub(super) use imp::{Directory, Scratch};
+pub(super) use imp::{Directory, ReaderScratch, reserve_handles};
 
 /// The buffers of a listing that has been read, for the next one to fill. A
 /// walk then allocates for a listing only when one is larger than any before.
 #[derive(Default)]
-pub(super) struct Spare {
-    entries: Vec<Listed>,
+pub(super) struct ListingBuffers {
+    entries: Vec<ListedEntry>,
     names: Vec<u8>,
-    sorted: Vec<Listed>,
+    sorted: Vec<ListedEntry>,
     keys: Vec<u128>,
 }
 
@@ -53,7 +53,7 @@ impl Default for Names {
 
 /// What a listing says an entry is, before its metadata is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(super) enum ListedKind {
     File,
     Directory,
     /// `directory` is `Some` where the platform tells file links from
@@ -71,16 +71,16 @@ pub(super) enum Kind {
     NonUtf8,
 }
 
-/// One listed entry. Its name is in [`Listing::names`].
+/// One listed entry. Its name is in [`DirectoryListing::names`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Listed {
+pub(super) struct ListedEntry {
     // The first eight bytes of the name, big-endian and zero-padded. Most
     // comparisons in the sort stop at this integer.
     prefix: u64,
     start: u32,
     len: u32,
-    pub kind: Kind,
-    // The entry's place in `Held`, for the reader that needs it.
+    pub kind: ListedKind,
+    // The entry's place in `ReaderData`, for the reader that needs it.
     #[cfg_attr(
         all(target_os = "linux", not(tarseer_portable_reader)),
         allow(dead_code)
@@ -88,8 +88,8 @@ pub(super) struct Listed {
     slot: u32,
 }
 
-impl Listed {
-    fn new(names: &mut Vec<u8>, name: &[u8], kind: Kind, slot: usize) -> Option<Self> {
+impl ListedEntry {
+    fn new(names: &mut Vec<u8>, name: &[u8], kind: ListedKind, slot: usize) -> Option<Self> {
         let start = u32::try_from(names.len()).ok()?;
         let len = u32::try_from(name.len()).ok()?;
         let slot = u32::try_from(slot).ok()?;
@@ -109,7 +109,7 @@ impl Listed {
         })
     }
 
-    /// Where the name is in [`Listing::text`]: its start and its length.
+    /// Where the name is in [`DirectoryListing::text`]: its start and its length.
     pub fn span(&self) -> (u32, u32) {
         (self.start, self.len)
     }
@@ -122,26 +122,26 @@ impl Listed {
 
 /// The entries of one directory, sorted by name, bytewise.
 #[derive(Default)]
-pub(super) struct Listing {
-    pub entries: Vec<Listed>,
+pub(super) struct DirectoryListing {
+    pub entries: Vec<ListedEntry>,
     names: Names,
-    // What the sort works in. See `Listing::sort`.
-    sorted: Vec<Listed>,
+    // What the sort works in. See `DirectoryListing::sort`.
+    sorted: Vec<ListedEntry>,
     keys: Vec<u128>,
     // What the reader keeps until the entries have been visited.
     #[cfg_attr(
         all(target_os = "linux", not(tarseer_portable_reader)),
         allow(dead_code)
     )]
-    held: imp::Held,
+    reader_data: imp::ReaderData,
     /// Entries the reader could not list: the error, the name if it is
     /// known, and what could not be read.
     pub failures: Vec<(std::io::Error, Option<String>, &'static str)>,
 }
 
-impl Listing {
+impl DirectoryListing {
     /// An empty listing that fills the buffers of `spare`.
-    fn from_spare(spare: &mut Spare) -> Self {
+    fn in_buffers(spare: &mut ListingBuffers) -> Self {
         Self {
             entries: std::mem::take(&mut spare.entries),
             names: Names::Bytes(std::mem::take(&mut spare.names)),
@@ -152,14 +152,14 @@ impl Listing {
     }
 
     /// Gives the buffers up for the next listing.
-    pub fn into_spare(self) -> Spare {
+    pub fn into_buffers(self) -> ListingBuffers {
         let (mut entries, mut names) = (self.entries, self.names.into_bytes());
         let (mut sorted, mut keys) = (self.sorted, self.keys);
         entries.clear();
         names.clear();
         sorted.clear();
         keys.clear();
-        Spare {
+        ListingBuffers {
             entries,
             names,
             sorted,
@@ -184,7 +184,7 @@ impl Listing {
     }
 
     /// All the names as one text, each followed by whatever the reader put
-    /// after it, or `None` if one of them is not UTF-8. [`Listed::span`] says
+    /// after it, or `None` if one of them is not UTF-8. [`ListedEntry::span`] says
     /// where a name is in it.
     pub fn text(&self) -> Option<&str> {
         match &self.names {
@@ -194,7 +194,7 @@ impl Listing {
     }
 
     /// The name of `listed` as text, or `None` if it is not UTF-8.
-    pub fn name_text(&self, listed: &Listed) -> Option<&str> {
+    pub fn name_text(&self, listed: &ListedEntry) -> Option<&str> {
         match &self.names {
             Names::Text(text) => {
                 text.get(listed.start as usize..(listed.start + listed.len) as usize)
@@ -252,7 +252,7 @@ impl Listing {
     }
 
     /// Returns the position of the entry named `name`, by binary search.
-    pub fn find(entries: &[Listed], names: &[u8], name: &[u8]) -> Option<usize> {
+    pub fn find(entries: &[ListedEntry], names: &[u8], name: &[u8]) -> Option<usize> {
         let mut prefix = [0; 8];
         let head = name.len().min(8);
         prefix[..head].copy_from_slice(&name[..head]);
@@ -279,8 +279,8 @@ impl Names {
 
 /// What the walk records of an entry.
 pub(super) struct Stat {
-    /// The entry's kind, for an entry listed as [`Kind::Unknown`].
-    pub kind: Kind,
+    /// The entry's kind, for an entry listed as [`ListedKind::Unknown`].
+    pub kind: ListedKind,
     pub size: u64,
     pub mtime: Option<Timestamp>,
     /// The permission bits.
@@ -289,7 +289,7 @@ pub(super) struct Stat {
 
 impl Stat {
     /// What a walk that reads no metadata records: nothing but the kind.
-    pub const fn unread(kind: Kind) -> Self {
+    pub const fn unread(kind: ListedKind) -> Self {
         Self {
             kind,
             size: 0,

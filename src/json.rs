@@ -16,7 +16,7 @@
 //! `name` a component, as in [`TreePart`]. A symlink's `directory` is `true` or
 //! `false` for a Windows directory or file link, and `null` where a symlink has
 //! no kind. `mtime` is whole seconds since the Unix epoch, or `null` when the
-//! filesystem reported no time; `mtime_nanos` is the nanoseconds after it, and
+//! filesystem reported no time. `mtime_nanos` is the nanoseconds after it, and
 //! `0` when `mtime` is `null`.
 //!
 //! The document is written straight from the rows, without a second copy of

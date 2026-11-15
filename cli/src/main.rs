@@ -13,7 +13,7 @@ use tarseer::frames::DEFAULT_THREADS;
 use tarseer::zstd::Zstd;
 use tarseer::{DEFAULT_BUDGET, Metadata, Skips, WalkError, WalkOptions, WriteError, walk_parts};
 
-// mimalloc for the binary only; the library sets no allocator.
+// The command uses mimalloc. The library sets no allocator.
 #[global_allocator]
 static GLOBAL: cyo_mimalloc::MiMalloc = cyo_mimalloc::MiMalloc;
 
@@ -69,6 +69,18 @@ fn main() -> ExitCode {
                 .help("Compression threads [default: 2]"),
         )
         .arg(
+            Arg::new("walk-threads")
+                .long("walk-threads")
+                .value_parser(value_parser!(usize))
+                .help("Threads that read directories ahead of the walk; with 0 the walk reads them itself [default: one per processor]"),
+        )
+        .arg(
+            Arg::new("max-walk-threads")
+                .long("max-walk-threads")
+                .value_parser(value_parser!(usize))
+                .help("The most walk threads, which the walk grows to while it waits on storage, on Linux [default: 4 × --walk-threads]"),
+        )
+        .arg(
             Arg::new("metadata")
                 .long("metadata")
                 .value_parser(["full", "kinds"])
@@ -84,6 +96,13 @@ fn main() -> ExitCode {
             .get_one::<u64>("budget")
             .copied()
             .unwrap_or(DEFAULT_BUDGET),
+        threads: matches
+            .get_one::<usize>("walk-threads")
+            .copied()
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(0, std::num::NonZero::get)
+            }),
+        max_threads: matches.get_one::<usize>("max-walk-threads").copied(),
         metadata: match matches.get_one::<String>("metadata").map(String::as_str) {
             Some("kinds") => Metadata::Kinds,
             _ => Metadata::Full,
@@ -91,12 +110,12 @@ fn main() -> ExitCode {
         ..WalkOptions::default()
     };
     match matches.get_one::<PathBuf>("out") {
-        Some(out) => write(directory, &options, out, &matches),
+        Some(out) => write_zstd_file(directory, &options, out, &matches),
         None => print_parts(directory, &options),
     }
 }
 
-fn write(
+fn write_zstd_file(
     directory: &Path,
     options: &WalkOptions<'_>,
     out: &Path,
@@ -122,7 +141,7 @@ fn write(
         .change_context(WriteError)
     {
         Ok(file) => file,
-        Err(report) => return fail(&report),
+        Err(report) => return print_failure(&report),
     };
     match write_file(
         directory,
@@ -135,7 +154,7 @@ fn write(
             summarize_manifest(&written);
             ExitCode::SUCCESS
         }
-        Err(report) => fail(&report),
+        Err(report) => print_failure(&report),
     }
 }
 
@@ -155,10 +174,10 @@ fn print_parts(directory: &Path, options: &WalkOptions<'_>) -> ExitCode {
     });
     match walked {
         Ok(skips) => {
-            summarize(&totals, skips);
+            summarize_parts(&totals, skips);
             ExitCode::SUCCESS
         }
-        Err(report) => fail(&report),
+        Err(report) => print_failure(&report),
     }
 }
 
@@ -173,13 +192,13 @@ struct Totals {
 // Prints the report and returns the failure exit code. `{:?}`, because a
 // `Report`'s `Display` is its top context alone and its `Debug` is every
 // context, every attachment, and a backtrace when `RUST_BACKTRACE` is set.
-fn fail<C: 'static>(report: &Report<C>) -> ExitCode {
+fn print_failure<C: 'static>(report: &Report<C>) -> ExitCode {
     eprintln!("tarseer: {report:?}");
     ExitCode::FAILURE
 }
 
 // The counts go to stderr so that stdout holds only the parts.
-fn summarize(totals: &Totals, skips: Skips) {
+fn summarize_parts(totals: &Totals, skips: Skips) {
     eprintln!(
         "{} parts, {} entries: {} files, {} directories, {} symlinks",
         totals.parts,
