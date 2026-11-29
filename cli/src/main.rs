@@ -17,17 +17,40 @@ use tarseer::{DEFAULT_BUDGET, Metadata, Skips, WalkError, WalkOptions, WriteErro
 #[global_allocator]
 static GLOBAL: cyo_mimalloc::MiMalloc = cyo_mimalloc::MiMalloc;
 
-fn main() -> ExitCode {
+/// Sets the allocator options that the command changes from mimalloc's
+/// defaults, unless the environment sets them.
+///
+/// The settings are made here, at run time, because `cargo install` does not
+/// read this repository's `.cargo/config.toml`, so build-time defaults would
+/// not reach an installed command. Arenas stay committed at once, as mimalloc
+/// does by default: committing page by page takes an `mprotect` for each page,
+/// which stalls the other threads.
+fn configure_allocator() {
     // Where memory is not overcommitted, as on Windows, mimalloc commits each
     // page whole. Committing on demand reduced the memory it commits on every
-    // tree we measured, at no measurable cost in time. Set
-    // `MIMALLOC_PAGE_COMMIT_ON_DEMAND` to override it.
+    // tree we measured, at no measurable cost in time.
     if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
         cyo_mimalloc::MiMalloc::option_set(
             cyo_mimalloc::mi_option_t::mi_option_page_commit_on_demand,
             2,
         );
     }
+    // With transparent huge pages, every region that a thread touches takes
+    // 2 MiB, and with many walk threads that is most of the command's memory.
+    // mimalloc only turns THP off for the process at startup, before `main`,
+    // so the command does that itself. The option stops mimalloc from asking
+    // for huge pages and from purging in 2 MiB steps.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        cyo_mimalloc::MiMalloc::option_set(cyo_mimalloc::mi_option_t::mi_option_allow_thp, 0);
+        // If the kernel refuses, THP stays on: the command uses more memory
+        // but works the same.
+        let _ = rustix::thread::disable_transparent_huge_pages(true);
+    }
+}
+
+fn main() -> ExitCode {
+    configure_allocator();
     let matches = Command::new("tarseer")
         .about("Walk a directory tree into parts: JSON lines on stdout, or the same lines as a zstd file")
         .version(env!("CARGO_PKG_VERSION"))
