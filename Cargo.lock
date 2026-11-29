@@ -299,6 +299,7 @@ dependencies = [
  "clap",
  "cyo-mimalloc",
  "error-stack",
+ "rustix",
  "tarseer",
 ]
 

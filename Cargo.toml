@@ -20,7 +20,7 @@ readme = "README.md"
 keywords = ["filesystem", "directory", "walk", "index", "zstd"]
 categories = ["filesystem"]
 rust-version = "1.95"
-exclude = [".cargo/", ".github/", ".gitignore", "clippy.toml", "rustfmt.toml"]
+exclude = [".github/", ".gitignore", "clippy.toml", "rustfmt.toml"]
 
 [features]
 default = ["zstd"]

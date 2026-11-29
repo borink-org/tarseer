@@ -24,5 +24,9 @@ error-stack = "0.8"
 # The binary's global allocator; the library sets none.
 cyo-mimalloc = "0.0.1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Turns transparent huge pages off for the process.
+rustix = { version = "1", default-features = false, features = ["std", "thread"] }
+
 [lints]
 workspace = true
